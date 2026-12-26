@@ -28,6 +28,7 @@ import android.database.sqlite.SQLiteOpenHelper;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Message;
+import android.net.Uri;
 import android.util.Log;
 
 import androidx.annotation.NonNull;
@@ -35,6 +36,8 @@ import androidx.annotation.Nullable;
 
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.client.data.ListUrlBuilder;
+import com.hippo.ehviewer.dao.BookmarkInfo;
+import com.hippo.ehviewer.download.ArchiveAccess;
 import com.hippo.ehviewer.dao.BlackList;
 import com.hippo.ehviewer.dao.BlackListDao;
 import com.hippo.ehviewer.dao.DaoMaster;
@@ -54,26 +57,27 @@ import com.hippo.ehviewer.dao.LocalFavoriteInfo;
 import com.hippo.ehviewer.dao.LocalFavoritesDao;
 import com.hippo.ehviewer.dao.QuickSearch;
 import com.hippo.ehviewer.dao.QuickSearchDao;
-import com.hippo.ehviewer.download.DownloadManager;
 import com.hippo.util.ExceptionUtils;
 import com.hippo.util.SqlUtils;
 import com.hippo.lib.yorozuya.IOUtils;
-import com.hippo.lib.yorozuya.ObjectUtils;
 import com.hippo.lib.yorozuya.collect.SparseJLArray;
 
 import org.greenrobot.greendao.AbstractDao;
+import org.greenrobot.greendao.database.StandardDatabase;
+import org.greenrobot.greendao.identityscope.IdentityScopeType;
 import org.greenrobot.greendao.query.CloseableListIterator;
 import org.greenrobot.greendao.query.LazyList;
 import org.greenrobot.greendao.query.QueryBuilder;
 
 import java.io.File;
 import java.io.FileInputStream;
+import java.io.InputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
-import java.io.OutputStream;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.List;
 import java.util.Objects;
 
@@ -166,22 +170,24 @@ public class EhDB {
                         "\"RECLASS\" TEXT," + // 13: reclass
                         "\"CREATE_TIME\" INTEGER," + // 14: create_time
                         "\"UPDATE_TIME\" INTEGER);"); // 15: update_time
-            case 6: // 6 to 7, add ARCHIVE_URI column to DOWNLOADS table
-                try {
-                    db.execSQL("ALTER TABLE \"DOWNLOADS\" ADD COLUMN \"ARCHIVE_URI\" TEXT");
-                } catch (Exception e) {
-                    // Column might already exist, ignore the error
-                    Log.w("EhDB", "Failed to add ARCHIVE_URI column, might already exist", e);
-                    Analytics.recordException(e);
+            case 6:
+                if (!hasColumn(db, "DOWNLOADS", "ARCHIVE_URI")) {
+                    db.execSQL("ALTER TABLE DOWNLOADS ADD COLUMN ARCHIVE_URI TEXT");
                 }
-            case 7: // 7 to 8, add LOCATION column to Gallery_Tags
-                try {
-                    db.execSQL("ALTER TABLE \"Gallery_Tags\" ADD COLUMN \"LOCATION\" TEXT");
-                } catch (Exception e) {
-                    Log.w("EhDB", "Failed to add LOCATION column, might already exist", e);
-                    Analytics.recordException(e);
+            case 7:
+                if (!hasColumn(db, "Gallery_Tags", "LOCATION")) {
+                    db.execSQL("ALTER TABLE Gallery_Tags ADD COLUMN LOCATION TEXT");
                 }
         }
+    }
+
+    private static boolean hasColumn(SQLiteDatabase db, String table, String column) {
+        try (Cursor rows = db.rawQuery("PRAGMA table_info(" + table + ")", null)) {
+            while (rows.moveToNext()) {
+                if (column.equalsIgnoreCase(rows.getString(1))) return true;
+            }
+        }
+        return false;
     }
 
     private static class OldDBHelper extends SQLiteOpenHelper {
@@ -421,17 +427,14 @@ public class EhDB {
 
     public static synchronized List<DownloadInfo> getAllDownloadInfo() {
         DownloadsDao dao = sDaoSession.getDownloadsDao();
-        List<DownloadInfo> list = new ArrayList<>();
-        try{
+        List<DownloadInfo> list;
+        try {
             list = dao.queryBuilder().orderDesc(DownloadsDao.Properties.Time).list();
-        } catch (SQLiteException ignore) {
-            try {
-                sDaoSession.getDatabase().execSQL("ALTER TABLE \"DOWNLOADS\" ADD COLUMN \"ARCHIVE_URI\" TEXT");
-            } catch (Exception e) {
-                // Column might already exist, ignore the error
-                Log.w("EhDB", "Failed to add ARCHIVE_URI column, might already exist", e);
-                Analytics.recordException(e);
-            }
+        } catch (SQLiteException failure) {
+            SQLiteDatabase db = (SQLiteDatabase) sDaoSession.getDatabase().getRawDatabase();
+            if (hasColumn(db, "DOWNLOADS", "ARCHIVE_URI")) throw failure;
+            db.execSQL("ALTER TABLE DOWNLOADS ADD COLUMN ARCHIVE_URI TEXT");
+            list = dao.queryBuilder().orderDesc(DownloadsDao.Properties.Time).list();
         }
         // Fix state
         for (DownloadInfo info : list) {
@@ -474,6 +477,28 @@ public class EhDB {
             // Insert
             dao.insert(downloadInfo);
         }
+    }
+
+    /** Parse and persist CSV downloads off the UI thread, then publish new rows on the main thread. */
+    public static synchronized List<DownloadInfo> importDownloadList(List<GalleryInfo> records) {
+        DaoSession session = new DaoMaster(sDaoSession.getDatabase()).newSession(IdentityScopeType.None);
+        DownloadsDao dao = session.getDownloadsDao();
+        List<DownloadInfo> added = new ArrayList<>();
+        session.runInTx(() -> {
+            for (GalleryInfo gallery : records) {
+                if (dao.load(gallery.gid) != null) continue;
+                DownloadInfo item = new DownloadInfo(gallery);
+                item.time = System.currentTimeMillis();
+                item.state = DownloadInfo.STATE_NONE;
+                dao.insert(item);
+                added.add(item);
+            }
+        });
+        return added;
+    }
+
+    public static synchronized void updateArchiveLinks(java.util.Collection<DownloadInfo> items) {
+        sDaoSession.getDownloadsDao().updateInTx(items);
     }
 
     public static synchronized void removeDownloadInfo(long gid) {
@@ -899,180 +924,205 @@ public class EhDB {
         sDaoSession.getFilterDao().update(filter);
     }
 
-    private static <T> boolean copyDao(AbstractDao<T, ?> from, AbstractDao<T, ?> to) {
-        try (CloseableListIterator<T> iterator = from.queryBuilder().listIterator()) {
-            while (iterator.hasNext()) {
-                to.insert(iterator.next());
-            }
+    private static <T> void copyDao(AbstractDao<T, ?> from, AbstractDao<T, ?> to) {
+        try (CloseableListIterator<T> rows = from.queryBuilder().listIterator()) {
+            while (rows.hasNext()) to.insert(rows.next());
         } catch (IOException e) {
-            return false;
+            throw new IllegalStateException("Cannot copy " + from.getTablename(), e);
         }
-        return true;
+        if (from.count() != to.count()) throw new IllegalStateException("Incomplete " + from.getTablename());
+    }
+
+    private static void copyTables(DaoSession from, DaoSession to) {
+        copyDao(from.getDownloadsDao(), to.getDownloadsDao());
+        copyDao(from.getDownloadLabelDao(), to.getDownloadLabelDao());
+        copyDao(from.getDownloadDirnameDao(), to.getDownloadDirnameDao());
+        copyDao(from.getHistoryDao(), to.getHistoryDao());
+        copyDao(from.getQuickSearchDao(), to.getQuickSearchDao());
+        copyDao(from.getLocalFavoritesDao(), to.getLocalFavoritesDao());
+        copyDao(from.getBookmarksBao(), to.getBookmarksBao());
+        copyDao(from.getFilterDao(), to.getFilterDao());
+        copyDao(from.getBlackListDao(), to.getBlackListDao());
+        copyDao(from.getGalleryTagsDao(), to.getGalleryTagsDao());
+    }
+
+    private static void copyBackup(InputStream source, File destination) throws IOException {
+        if (source == null) throw new IOException("Cannot open backup");
+        try (InputStream in = source; FileOutputStream out = new FileOutputStream(destination)) {
+            if (IOUtils.copy(in, out) == 0) throw new IOException("Empty backup");
+            out.getFD().sync();
+        }
+    }
+
+    private static void validateBackup(SQLiteDatabase db, DaoSession session) throws IOException {
+        try (Cursor c = db.rawQuery("PRAGMA quick_check", null)) {
+            if (!c.moveToFirst() || !"ok".equals(c.getString(0))) throw new IOException("Invalid backup");
+        }
+        for (AbstractDao<?, ?> dao : session.getAllDaos()) {
+            try (Cursor columns = db.rawQuery("SELECT * FROM " + dao.getTablename() + " LIMIT 0", null)) {
+                for (String name : dao.getAllColumns()) columns.getColumnIndexOrThrow(name);
+            }
+        }
     }
 
     public static synchronized boolean exportDB(Context context, File file) {
-        final String ehExportName = "eh.export.db";
-
-        // Ensure source database has ARCHIVE_URI column
+        File scratch = null;
+        File pending = null;
         try {
-            sDaoSession.getDatabase().execSQL("ALTER TABLE \"DOWNLOADS\" ADD COLUMN \"ARCHIVE_URI\" TEXT");
-        } catch (Exception e) {
-            // Column might already exist, ignore the error
-            Log.d(TAG, "ARCHIVE_URI column already exists or failed to add", e);
-        }
-
-        // Delete old export db
-        context.deleteDatabase(ehExportName);
-
-        DBOpenHelper helper = new DBOpenHelper(context.getApplicationContext(), ehExportName, null);
-
-        try {
-            // Copy data to a export db
-            try (SQLiteDatabase db = helper.getWritableDatabase()) {
-                DaoMaster daoMaster = new DaoMaster(db);
-                DaoSession exportSession = daoMaster.newSession();
-                if (! copyDao(sDaoSession.getDownloadsDao(), exportSession.getDownloadsDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getDownloadLabelDao(), exportSession.getDownloadLabelDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getDownloadDirnameDao(), exportSession.getDownloadDirnameDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getHistoryDao(), exportSession.getHistoryDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getQuickSearchDao(), exportSession.getQuickSearchDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getLocalFavoritesDao(), exportSession.getLocalFavoritesDao()))
-                    return false;
-                if (!copyDao(sDaoSession.getBookmarksBao(), exportSession.getBookmarksBao()))
-                    return false;
-                if (!copyDao(sDaoSession.getFilterDao(), exportSession.getFilterDao()))
-                    return false;
+            scratch = File.createTempFile("eh-export-", ".db", context.getCacheDir());
+            try (SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(scratch, null)) {
+                DaoMaster.createAllTables(new StandardDatabase(db), false);
+                db.setVersion(DaoMaster.SCHEMA_VERSION);
+                DaoSession dest = new DaoMaster(db).newSession(IdentityScopeType.None);
+                DaoSession source = new DaoMaster(sDaoSession.getDatabase()).newSession(IdentityScopeType.None);
+                dest.runInTx(() -> copyTables(source, dest));
             }
-
-            // Copy export db to data dir
-            File dbFile = context.getDatabasePath(ehExportName);
-            if (dbFile == null || !dbFile.isFile()) {
-                return false;
+            try (SQLiteDatabase db = SQLiteDatabase.openDatabase(scratch.getPath(), null, SQLiteDatabase.OPEN_READONLY)) {
+                validateBackup(db, new DaoMaster(db).newSession(IdentityScopeType.None));
             }
-            InputStream is = null;
-            OutputStream os = null;
-            try {
-                is = new FileInputStream(dbFile);
-                os = new FileOutputStream(file);
-                IOUtils.copy(is, os);
-                return true;
-            } catch (IOException e) {
-                e.printStackTrace();
-            } finally {
-                IOUtils.closeQuietly(is);
-                IOUtils.closeQuietly(os);
-            }
-            // Delete failed file
-            file.delete();
+            pending = File.createTempFile("eh-export-", ".part", file.getAbsoluteFile().getParentFile());
+            copyBackup(new FileInputStream(scratch), pending);
+            return pending.length() == scratch.length() && pending.renameTo(file);
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Cannot export database", e);
             return false;
         } finally {
-            context.deleteDatabase(ehExportName);
+            if (scratch != null) SQLiteDatabase.deleteDatabase(scratch);
+            if (pending != null && pending.exists() && !pending.delete()) Log.w(TAG, "Cannot clean backup temp");
         }
     }
 
-    /**
-     * @param file The db file
-     * @return error string, null for no error
-     */
-    public static synchronized String importDB(Context context, File file, Handler handler) {
-        try {
-            SQLiteDatabase db = SQLiteDatabase.openDatabase(
-                    file.getPath(), null, SQLiteDatabase.NO_LOCALIZED_COLLATORS);
-            int newVersion = DaoMaster.SCHEMA_VERSION;
-            int oldVersion = db.getVersion();
-            if (oldVersion < newVersion) {
-                upgradeDB(db, oldVersion);
-                db.setVersion(newVersion);
-            } else if (oldVersion > newVersion) {
-                return context.getString(R.string.cant_read_the_file);
+    /** Merge only missing records. Existing local downloads keep their directory and status. */
+    private static void mergeBackup(DaoSession source, DaoSession dest, Handler handler,
+                                    List<DownloadLabel> labels, List<DownloadInfo> downloads) {
+        Set<String> knownLabels = new HashSet<>();
+        for (DownloadLabel label : dest.getDownloadLabelDao().loadAll()) knownLabels.add(label.getLabel());
+        for (DownloadLabel label : source.getDownloadLabelDao().loadAll()) {
+            if (label.getLabel() != null && knownLabels.add(label.getLabel())) {
+                label.setId(null);
+                dest.getDownloadLabelDao().insert(label);
+                labels.add(label);
             }
-
-            DaoMaster daoMaster = new DaoMaster(db);
-            DaoSession session = daoMaster.newSession();
-            sendImportProgress(handler, 10);
-            DownloadManager manager = EhApplication.getDownloadManager(context);
-            // Download label
-            List<DownloadLabel> downloadLabelList = session.getDownloadLabelDao().queryBuilder().list();
-            manager.addDownloadLabel(downloadLabelList);
-            // Downloads
-            List<DownloadInfo> downloadInfoList = session.getDownloadsDao().queryBuilder().list();
-            manager.addDownload(downloadInfoList);
-
-            sendImportProgress(handler, 50);
-            // Download dirname
-            List<DownloadDirname> downloadDirnameList = session.getDownloadDirnameDao().queryBuilder().list();
-            for (DownloadDirname dirname : downloadDirnameList) {
-                putDownloadDirname(dirname.getGid(), dirname.getDirname());
-            }
-            sendImportProgress(handler, 90);
-
-            // History
-            List<HistoryInfo> historyInfoList = session.getHistoryDao().queryBuilder().list();
-            putHistoryInfo(historyInfoList);
-
-            // QuickSearch
-            List<QuickSearch> quickSearchList = session.getQuickSearchDao().queryBuilder().list();
-            List<QuickSearch> currentQuickSearchList = sDaoSession.getQuickSearchDao().queryBuilder().list();
-            for (QuickSearch quickSearch : quickSearchList) {
-                String name = quickSearch.name;
-                for (QuickSearch q : currentQuickSearchList) {
-                    if (ObjectUtils.equal(q.name, name)) {
-                        // The same name
-                        name = null;
-                        break;
-                    }
-                }
-                if (null == name) {
-                    continue;
-                }
-                insertQuickSearch(quickSearch);
-            }
-
-            // LocalFavorites
-            List<LocalFavoriteInfo> localFavoriteInfoList = session.getLocalFavoritesDao().queryBuilder().list();
-            for (LocalFavoriteInfo info : localFavoriteInfoList) {
-                putLocalFavorite(info);
-            }
-
-            // Bookmarks
-            // TODO
-
-            // Filter
-            List<Filter> filterList = session.getFilterDao().queryBuilder().list();
-            List<Filter> currentFilterList = sDaoSession.getFilterDao().queryBuilder().list();
-            for (Filter filter : filterList) {
-                if (!currentFilterList.contains(filter)) {
-                    addFilter(filter);
-                }
-            }
-
-            List<BlackList> blackList = session.getBlackListDao().queryBuilder().list();
-            List<BlackList> currentBlackList = sDaoSession.getBlackListDao().queryBuilder().list();
-            for (BlackList black : blackList) {
-                if (!currentBlackList.contains(black)) {
-                    insertBlackList(black);
-                }
-            }
-
-            List<GalleryTags> galleryTagsList = session.getGalleryTagsDao().queryBuilder().list();
-            List<GalleryTags> currentGalleryTags = sDaoSession.getGalleryTagsDao().queryBuilder().list();
-            for (GalleryTags tags : galleryTagsList) {
-                if (!currentGalleryTags.contains(tags)) {
-                    insertGalleryTags(tags);
-                }
-            }
-
-            return null;
-        } catch (Throwable e) {
-            ExceptionUtils.throwIfFatal(e);
-            // Ignore
-            return context.getString(R.string.cant_read_the_file);
         }
+        Set<String> archiveUris = new HashSet<>();
+        for (DownloadInfo item : dest.getDownloadsDao().loadAll()) {
+            if (item.archiveUri != null) archiveUris.add(ArchiveAccess.key(item.archiveUri));
+        }
+        Set<Long> skipped = new HashSet<>();
+        for (DownloadInfo item : source.getDownloadsDao().loadAll()) {
+            if (dest.getDownloadsDao().load(item.gid) != null ||
+                    (item.archiveUri != null && !archiveUris.add(ArchiveAccess.key(item.archiveUri)))) {
+                skipped.add(item.gid);
+                continue;
+            }
+            if (item.state == DownloadInfo.STATE_WAIT || item.state == DownloadInfo.STATE_DOWNLOAD) {
+                item.state = DownloadInfo.STATE_NONE;
+            }
+            if (!knownLabels.contains(item.label)) item.label = null;
+            dest.getDownloadsDao().insert(item);
+            downloads.add(item);
+        }
+        sendImportProgress(handler, 50);
+        for (DownloadDirname mapping : source.getDownloadDirnameDao().loadAll()) {
+            long gid = mapping.getGid();
+            if (!skipped.contains(gid) && dest.getDownloadDirnameDao().load(gid) == null) {
+                dest.getDownloadDirnameDao().insert(mapping);
+            }
+        }
+        for (HistoryInfo item : source.getHistoryDao().loadAll()) {
+            if (dest.getHistoryDao().load(item.gid) == null) dest.getHistoryDao().insert(item);
+        }
+        Set<String> names = new HashSet<>();
+        for (QuickSearch q : dest.getQuickSearchDao().loadAll()) names.add(q.name);
+        for (QuickSearch q : source.getQuickSearchDao().loadAll()) {
+            if (names.add(q.name)) {
+                q.id = null;
+                dest.getQuickSearchDao().insert(q);
+            }
+        }
+        for (LocalFavoriteInfo item : source.getLocalFavoritesDao().loadAll()) {
+            if (dest.getLocalFavoritesDao().load(item.gid) == null) dest.getLocalFavoritesDao().insert(item);
+        }
+        for (BookmarkInfo item : source.getBookmarksBao().loadAll()) {
+            if (dest.getBookmarksBao().load(item.gid) == null) dest.getBookmarksBao().insert(item);
+        }
+        sendImportProgress(handler, 90);
+        Set<Filter> filters = new HashSet<>(dest.getFilterDao().loadAll());
+        for (Filter filter : source.getFilterDao().loadAll()) {
+            if (filters.add(filter)) {
+                filter.setId(null);
+                dest.getFilterDao().insert(filter);
+            }
+        }
+        Set<String> blocked = new HashSet<>();
+        for (BlackList b : dest.getBlackListDao().loadAll()) blocked.add(b.badgayname);
+        for (BlackList b : source.getBlackListDao().loadAll()) {
+            if (b.badgayname != null && blocked.add(b.badgayname)) {
+                b.id = null;
+                dest.getBlackListDao().insert(b);
+            }
+        }
+        for (GalleryTags tags : source.getGalleryTagsDao().loadAll()) {
+            if (dest.getGalleryTagsDao().load(tags.gid) == null) dest.getGalleryTagsDao().insert(tags);
+        }
+    }
+
+    /** Always upgrade a private copy, and never publish in-memory rows before the transaction commits. */
+    public static String importDB(Context context, File file, Handler handler) {
+        return importDB(context, Uri.fromFile(file), handler);
+    }
+
+    public static synchronized String importDB(Context context, Uri uri, Handler handler) {
+        File scratch = null;
+        List<DownloadLabel> labels = new ArrayList<>();
+        List<DownloadInfo> downloads = new ArrayList<>();
+        try {
+            scratch = File.createTempFile("eh-import-", ".db", context.getCacheDir());
+            copyBackup(context.getContentResolver().openInputStream(uri), scratch);
+            try (SQLiteDatabase db = SQLiteDatabase.openDatabase(scratch.getPath(), null, SQLiteDatabase.NO_LOCALIZED_COLLATORS)) {
+                int version = db.getVersion();
+                if (version < 2 || version > DaoMaster.SCHEMA_VERSION) throw new IOException("Unknown schema");
+                if (version < DaoMaster.SCHEMA_VERSION) {
+                    upgradeDB(db, version);
+                    db.setVersion(DaoMaster.SCHEMA_VERSION);
+                }
+                DaoSession source = new DaoMaster(db).newSession(IdentityScopeType.None);
+                validateBackup(db, source);
+                sendImportProgress(handler, 10);
+                DaoSession dest = new DaoMaster(sDaoSession.getDatabase()).newSession(IdentityScopeType.None);
+                dest.runInTx(() -> mergeBackup(source, dest, handler, labels, downloads));
+                sDaoSession.clear();
+            }
+        } catch (IOException | RuntimeException e) {
+            Log.e(TAG, "Cannot import database", e);
+            return context.getString(R.string.cant_read_the_file);
+        } finally {
+            if (scratch != null) SQLiteDatabase.deleteDatabase(scratch);
+        }
+        // Never truncate a larger backup to a fresh install's 100-row default.
+        long historySize = sDaoSession.getHistoryDao().count();
+        if (historySize > MAX_HISTORY_COUNT) {
+            int limit = (int) Math.min(Integer.MAX_VALUE, historySize);
+            for (String choice : context.getResources().getStringArray(R.array.history_info_size_entry_values)) {
+                int candidate = Integer.parseInt(choice);
+                if (candidate >= historySize) {
+                    limit = candidate;
+                    break;
+                }
+            }
+            MAX_HISTORY_COUNT = limit;
+            Settings.setHistoryInfoSize(limit);
+        }
+        com.hippo.ehviewer.client.EhFilter filter = com.hippo.ehviewer.client.EhEngine.sEhFilter;
+        if (filter != null) {
+            List<Filter> filters = getAllFilter();
+            handler.post(() -> filter.replaceFilters(filters));
+        }
+        if (!labels.isEmpty() || !downloads.isEmpty()) {
+            Context app = context.getApplicationContext();
+            handler.post(() -> EhApplication.getDownloadManager(app).onDatabaseImported(labels, downloads));
+        }
+        return null;
     }
 
     private static void sendImportProgress(Handler handler, int progress) {

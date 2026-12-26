@@ -25,6 +25,7 @@ class ArchiverDownloadProgress : LinearLayout {
     private var showing = false
     private var paused = false
     private var boundGid = -1L
+    private var boundTask = -1L
     private var downloadListener: ArchiverDownloader.Listener? = null
 
     constructor(context: Context) : super(context) {
@@ -66,10 +67,8 @@ class ArchiverDownloadProgress : LinearLayout {
         if (galleryInfo == null) {
             return
         }
-        if (showing && boundGid == galleryInfo.gid) {
-            return
-        }
         val taskId = Settings.getArchiverDownloadId(galleryInfo.gid)
+        if (showing && boundGid == galleryInfo.gid && boundTask == taskId) return
         if (taskId == -1L) {
             return
         }
@@ -77,6 +76,7 @@ class ArchiverDownloadProgress : LinearLayout {
         unbindListener(downloader)
         showing = true
         boundGid = galleryInfo.gid
+        boundTask = taskId
         visibility = VISIBLE
         updateProgressUi(0, 0, 0, Settings.getArchiverDownloadPaused(taskId))
 
@@ -92,29 +92,32 @@ class ArchiverDownloadProgress : LinearLayout {
                 if (gid != targetGid) {
                     return
                 }
-                post { updateProgressUi(downloaded, total, speed, paused) }
+                post {
+                    if (downloadListener === this && boundTask == taskId) {
+                        updateProgressUi(downloaded, total, speed, paused)
+                    }
+                }
             }
 
             override fun onSuccess(gid: Long, taskId: Long, zipFile: File) {
                 if (gid != targetGid) {
                     return
                 }
-                postDone()
+                postDone(taskId)
             }
 
             override fun onFailure(gid: Long, taskId: Long, e: Exception?) {
                 if (gid != targetGid) {
                     return
                 }
-                post { statusText.setText(R.string.download_state_failed) }
-                postDone()
+                postDone(taskId)
             }
 
             override fun onCancel(gid: Long, taskId: Long) {
                 if (gid != targetGid) {
                     return
                 }
-                postDone()
+                postDone(taskId)
             }
         }
         downloader.addListener(downloadListener!!)
@@ -145,10 +148,11 @@ class ArchiverDownloadProgress : LinearLayout {
             return
         }
         val gid = boundGid
+        val taskId = boundTask
         AlertDialog.Builder(context)
             .setMessage(R.string.archiver_download_cancel_confirm)
             .setPositiveButton(R.string.yes) { _, _ ->
-                ArchiverDownloader.getInstance(context)?.cancel(gid)
+                if (Settings.getArchiverDownloadId(gid) == taskId) ArchiverDownloader.getInstance(context)?.cancel(gid)
             }
             .setNegativeButton(R.string.cancel, null)
             .show()
@@ -156,6 +160,14 @@ class ArchiverDownloadProgress : LinearLayout {
 
     private fun updateProgressUi(downloaded: Long, total: Long, speed: Long, paused: Boolean) {
         this.paused = paused
+        val importing = ArchiverDownloader.getInstance(context)?.getProgress(boundGid)?.importing == true
+        pauseResumeButton.isEnabled = !importing
+        cancelButton.isEnabled = !importing
+        if (importing) {
+            statusText.setText(R.string.import_archive_processing)
+            progressBar.progress = 100
+            return
+        }
         val progress = if (total > 0) downloaded * 100.0 / total else 0.0
         val percent = String.format(Locale.getDefault(), "%.2f", progress) + "%"
         if (paused) {
@@ -177,8 +189,9 @@ class ArchiverDownloadProgress : LinearLayout {
         progressBar.progress = progress.toInt()
     }
 
-    private fun postDone() {
+    private fun postDone(taskId: Long) {
         post {
+            if (taskId != boundTask) return@post
             unbindListener(ArchiverDownloader.getInstance(context))
             visibility = GONE
             showing = false

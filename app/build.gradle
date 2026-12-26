@@ -3,17 +3,13 @@ apply plugin: "org.jetbrains.kotlin.android"
 apply plugin: "org.jetbrains.kotlin.plugin.parcelize"
 apply plugin: "org.jetbrains.kotlin.kapt"
 apply plugin: "com.jaredsburrows.license"
-if (file('google-services.json').exists()) {
-    apply plugin: 'com.google.gms.google-services'
-    apply plugin: 'com.google.firebase.crashlytics'
-}
 
 android {
     namespace 'com.hippo.ehviewer'
     testNamespace 'com.hippo.ehviewer.debug'
     compileSdk 35
 //    buildToolsVersion "30.0.3"
-//    ndkVersion '26.1.10909125'
+    ndkVersion '28.2.13676358'
 
     flavorDimensions "distribute"
     productFlavors {
@@ -26,12 +22,12 @@ android {
     }
 
     defaultConfig {
-        applicationId "com.xjs.ehviewer"
+        applicationId "com.iloveyui.ehviewer"
         minSdkVersion 23
         //noinspection ExpiredTargetSdkVersion
         targetSdkVersion 30
-        versionCode 111
-        versionName "2.0.2.11"
+        versionCode 112
+        versionName "2.0.2.11.1"
         vectorDrawables.useSupportLibrary = true
         resourceConfigurations += ['zh', 'zh-rCN', 'zh-rHK', 'zh-rTW', 'es', 'ja', 'ko', 'fr', 'de', 'th']
         testOptions.unitTests.includeAndroidResources = true
@@ -58,17 +54,15 @@ android {
         release {
             minifyEnabled false
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
-            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.hippo.ehviewer.fileprovider"'
         }
         debug {
             applicationIdSuffix ".debug"
-            buildConfigField 'String', 'FILE_PROVIDER_AUTHORITY', '"com.hippo.ehviewer.debug.fileprovider"'
         }
     }
 
     externalNativeBuild {
         cmake {
-//            version '3.30.5'
+            version '3.22.1'
             path file('src/main/cpp/CMakeLists.txt')
         }
     }
@@ -103,16 +97,6 @@ dependencies {
 
     implementation 'com.google.android.material:material:1.14.0'
 
-    // app使用情况数据收集
-    // Import the BoM for the Firebase platform
-//    implementation platform('com.google.firebase:firebase-bom:32.1.0')
-
-    // Add the dependencies for the Crashlytics and Analytics libraries
-    // When using the BoM, you don't specify versions in Firebase library dependencies
-    implementation 'com.google.firebase:firebase-crashlytics:20.1.0'
-    implementation 'com.google.firebase:firebase-analytics:23.2.0'
-//    implementation 'com.google.firebase:firebase-analytics:21.5.1'
-
     implementation fileTree(include: ['*.jar'], dir: 'libs')
     implementation "androidx.activity:activity:1.2.4"
     implementation 'androidx.appcompat:appcompat:1.7.0'
@@ -135,7 +119,6 @@ dependencies {
     implementation 'com.github.ybq:Android-SpinKit:1.4.0'
     implementation 'com.alibaba:fastjson:1.2.83'
 
-    implementation 'com.android.support:multidex:1.0.3'
     /**
      * 原始依赖
      */
@@ -163,6 +146,7 @@ dependencies {
 //    implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:5.0.0-alpha.11'
     // 还是旧版稳定好用
     implementation 'com.squareup.okhttp3:okhttp:3.14.7'
+    implementation 'com.squareup.okio:okio:3.7.0'
     implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:3.14.7'
     implementation 'com.github.xiaojieonly:Android-Request-Inspector-WebView:70403bb'
 
@@ -178,20 +162,23 @@ dependencies {
 
     //事件通知
     implementation 'org.greenrobot:eventbus:3.3.1'
-    //loading组件
-    implementation 'com.github.ybq:Android-SpinKit:1.4.0'
     implementation 'androidx.constraintlayout:constraintlayout:2.1.4'
     // 引入 Google 的弹性流式布局库
     implementation 'com.google.android.flexbox:flexbox:3.0.0'
 
 
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.robolectric:robolectric:4.2.1'
+    testImplementation 'org.robolectric:robolectric:4.14.1'
     testImplementation 'org.jooq:joor:0.9.6'
 
     // https://mvnrepository.com/artifact/androidx.webkit/webkit
     runtimeOnly group: 'androidx.webkit', name: 'webkit', version: '1.13.0'
 
+}
+
+// Host JVM tests use Robolectric's Conscrypt provider, not the Android JNI library.
+configurations.matching { it.name.endsWith('UnitTestRuntimeClasspath') }.configureEach {
+    exclude group: 'org.conscrypt', module: 'conscrypt-android'
 }
 
 configurations.configureEach {

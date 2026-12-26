@@ -44,7 +44,7 @@ import java.util.Calendar;
 
 public class AppConfig {
 
-    private static final String APP_DIRNAME = "EhViewer";
+    private static final String APP_DIRNAME = "EhViewerPlus";
 
     private static final String DOWNLOAD = "download";
     private static final String TEMP = "temp";
@@ -71,7 +71,12 @@ public class AppConfig {
      */
     public static boolean canUsePublicStorage() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            return Environment.isExternalStorageManager();
+            try {
+                return Environment.isExternalStorageManager();
+            } catch (RuntimeException unavailable) {
+                // Some devices expose no mounted external volumes during startup.
+                return false;
+            }
         }
         if (sContext == null) {
             return false;
@@ -81,7 +86,7 @@ public class AppConfig {
     }
 
     /**
-     * 应用数据根目录。已有公共存储权限时仍使用共享存储下的 EhViewer，
+     * 应用数据根目录。已有公共存储权限时仍使用共享存储下的 EhViewerPlus，
      * 未授权时改用应用专属外部目录，不需要存储权限。
      */
     @Nullable
@@ -129,7 +134,7 @@ public class AppConfig {
     }
 
     /**
-     * 种子保存目录。已授权时仍写到公共 Download/Ehviewer/Torrent，否则写到应用专属目录。
+     * 种子保存目录。已授权时仍写到公共 Download/EhViewerPlus/Torrent，否则写到应用专属目录。
      */
     @Nullable
     public static File getTorrentDir() {

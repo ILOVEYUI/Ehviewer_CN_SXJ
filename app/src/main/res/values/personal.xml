@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_app_label" translatable="false">EhViewer+</string>
+    <string name="personal_analytics_off">This build does not include Firebase Analytics or Crashlytics.</string>
+    <string name="archive_reconnect">Select this archive again to restore access, or choose its containing folder to reconnect multiple archives. Your library entries will be kept.</string>
+    <string name="archive_folder_access">Android limits the number of individual files with lasting access. Choose the containing folder to share one permission across archives in it.</string>
+    <string name="archive_pick_folder">Choose folder</string>
+    <string name="archive_pick_file">Choose file</string>
+    <string name="archive_folder_reconnected">Reconnected %1$d archives.</string>
+    <string name="archive_in_use">Pause the normal download for this gallery first.</string>
+    <string name="archive_page_failed">Page %1$d of %2$d failed. Tap Resume to import again from %3$s</string>
+    <string name="archive_kept">Import failed. Tap Resume to import again from %1$s</string>
+    <string name="export_choose_again">Choose another destination</string>
+</resources>

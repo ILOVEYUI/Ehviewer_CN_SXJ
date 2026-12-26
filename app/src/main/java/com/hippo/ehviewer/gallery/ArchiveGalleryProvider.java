@@ -19,6 +19,7 @@ package com.hippo.ehviewer.gallery;
 import android.content.Context;
 import android.graphics.drawable.BitmapDrawable;
 import android.net.Uri;
+import com.hippo.ehviewer.Settings;
 import android.os.Process;
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -26,6 +27,7 @@ import com.hippo.a7zip.ArchiveException;
 import com.hippo.ehviewer.GetText;
 import com.hippo.ehviewer.R;
 import com.hippo.lib.glgallery.GalleryPageView;
+import com.hippo.lib.yorozuya.IOUtils;
 import com.hippo.lib.image.Image;
 //import com.hippo.lib.image.Image1;
 import com.hippo.unifile.UniFile;
@@ -61,8 +63,22 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
   private final LinkedHashMap<Integer, InputStream> streams = new LinkedHashMap<>();
   private final AtomicInteger decodingIndex = new AtomicInteger(GalleryPageView.INVALID_INDEX);
 
-  public ArchiveGalleryProvider(Context context, Uri uri) {
-    file = UniFile.fromUri(context, uri);
+  private final long libraryId;
+
+  public ArchiveGalleryProvider(Context context, Uri uri, long libraryId) {
+    this.libraryId = libraryId;
+    file = UniFile.isTreeUri(uri) && uri.getPathSegments().size() >= 4
+        ? UniFile.fromSingleUri(context, uri) : UniFile.fromUri(context, uri);
+  }
+
+  @Override
+  public int getStartPage() {
+    return Settings.getArchivePage(libraryId);
+  }
+
+  @Override
+  public void putStartPage(int page) {
+    if (libraryId > 0) Settings.recordArchivePage(libraryId, page, size);
   }
 
   @Override
@@ -171,19 +187,18 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
         return;
       }
 
-      A7ZipArchive archive = null;
-      try {
-        archive = A7ZipArchive.create(uraf);
-      } catch (ArchiveException e) {
-        e.printStackTrace();
+      try (UniRandomAccessFile source = uraf; A7ZipArchive archive = A7ZipArchive.create(source)) {
+        readEntries(archive);
+      } catch (Exception e) {
+        if (!Thread.currentThread().isInterrupted()) {
+          size = STATE_ERROR;
+          error = GetText.getString(R.string.error_invalid_archive);
+          notifyDataChanged();
+        }
       }
-      if (archive == null) {
-        size = STATE_ERROR;
-        error = GetText.getString(R.string.error_invalid_archive);
-        notifyDataChanged();
-        return;
-      }
+    }
 
+    private void readEntries(A7ZipArchive archive) {
       List<A7ZipArchive.A7ZipArchiveEntry> entries = archive.getArchiveEntries();
       Collections.sort(entries, naturalComparator);
 
@@ -218,6 +233,7 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
 
         synchronized (streams) {
           if (streams.get(index) != null) {
+            extractingIndex.lazySet(GalleryPageView.INVALID_INDEX);
             continue;
           }
           streams.put(index, pipe.inputStream);
@@ -229,6 +245,7 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
         } catch (ArchiveException e) {
           e.printStackTrace();
         } finally {
+          IOUtils.closeQuietly(pipe.outputStream);
           extractingIndex.lazySet(GalleryPageView.INVALID_INDEX);
         }
       }
@@ -282,6 +299,7 @@ public class ArchiveGalleryProvider extends GalleryProvider2 {
             notifyPageFailed(index, GetText.getString(R.string.error_decoding_failed));
           }
         } finally {
+          IOUtils.closeQuietly(stream);
           decodingIndex.lazySet(GalleryPageView.INVALID_INDEX);
         }
       }

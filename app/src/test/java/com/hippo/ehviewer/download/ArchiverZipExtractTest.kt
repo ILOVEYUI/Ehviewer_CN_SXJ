@@ -13,6 +13,17 @@ import java.util.zip.ZipOutputStream
 
 class ArchiverZipExtractTest {
 
+    @Test fun namesRemainDistinctWhenTitlesNormalizeOrTruncateToTheSameValue() {
+        for (name in listOf("Sample", "画".repeat(180), "")) {
+            val first = ArchiverDownloadCompleter.createFileName(name, 71)
+            val second = ArchiverDownloadCompleter.createFileName(name, 92)
+            assertFalse(first == second)
+            assertTrue(("$first.zip").toByteArray().size <= 255)
+        }
+        assertFalse(ArchiverDownloadCompleter.createFileName("A:B", 71) ==
+                ArchiverDownloadCompleter.createFileName("AB", 92))
+    }
+
     @Test
     fun unzipLongDirectoryKeepsZipOrderAndSkipsNonImages() {
         val root = Files.createTempDirectory("archiver-unzip").toFile()

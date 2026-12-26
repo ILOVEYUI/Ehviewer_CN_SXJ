@@ -19,11 +19,17 @@ import android.app.Activity
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
-import android.util.Log
+import android.os.Handler
+import android.os.Looper
+import androidx.appcompat.app.AlertDialog
+import com.hippo.ehviewer.download.ArchiveAccess
+import com.hippo.util.IoThreadPoolExecutor
+import com.hippo.unifile.UniFile
 import android.widget.Toast
 import androidx.activity.result.ActivityResult
 import androidx.activity.result.ActivityResultLauncher
 import com.hippo.ehviewer.R
+import com.hippo.ehviewer.ui.GalleryActivity
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.dao.DownloadInfo
 import com.hippo.ehviewer.download.DownloadManager
@@ -46,9 +52,57 @@ class DownloadArchiveImporter(private val mHost: Host) {
         fun updateView()
 
         val downloadManager: DownloadManager?
+        fun launchGalleryActivity(intent: Intent)
     }
 
-    fun importLocalArchive(filePickerLauncher: ActivityResultLauncher<Intent?>) {
+    private val main = Handler(Looper.getMainLooper())
+    var reconnectGid: Long = -1L
+    private var offeredFolder = false
+
+    fun importLocalArchive(launcher: ActivityResultLauncher<Intent?>) {
+        val context = mHost.eHContext ?: return
+        reconnectGid = -1L
+        // Offer consolidation well before older Android versions' file-grant limit.
+        if (!offeredFolder && context.contentResolver.persistedUriPermissions.count { !UniFile.isTreeUri(it.uri) } >= 96) {
+            offeredFolder = true
+            chooseAccess(context, launcher, R.string.archive_folder_access)
+        } else pickFile(launcher)
+    }
+
+    fun open(info: DownloadInfo, launcher: ActivityResultLauncher<Intent?>) {
+        val context = mHost.eHContext ?: return
+        val uri = Uri.parse(info.archiveUri)
+        IoThreadPoolExecutor.instance.execute {
+            val available = ArchiveAccess.readable(context, uri)
+            main.post {
+                if (mHost.eHContext == null || mHost.downloadManager?.getDownloadInfo(info.gid) !== info) return@post
+                if (available) {
+                    mHost.launchGalleryActivity(Intent(context, GalleryActivity::class.java)
+                        .setAction(Intent.ACTION_VIEW).setData(uri)
+                        .putExtra(GalleryActivity.KEY_GALLERY_INFO, info))
+                } else {
+                    reconnectGid = info.gid
+                    chooseAccess(context, launcher, R.string.archive_reconnect)
+                }
+            }
+        }
+    }
+
+    private fun chooseAccess(context: Context, launcher: ActivityResultLauncher<Intent?>, message: Int) {
+        AlertDialog.Builder(context).setMessage(message)
+            .setPositiveButton(R.string.archive_pick_folder) { _, _ ->
+                try {
+                    launcher.launch(Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION))
+                } catch (_: android.content.ActivityNotFoundException) {
+                    pickFile(launcher)
+                }
+            }
+            .setNeutralButton(R.string.archive_pick_file) { _, _ -> pickFile(launcher) }
+            .setNegativeButton(R.string.cancel, null).show()
+    }
+
+    private fun pickFile(filePickerLauncher: ActivityResultLauncher<Intent?>) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT)
         intent.setType("*/*")
         intent.putExtra(
@@ -84,135 +138,91 @@ class DownloadArchiveImporter(private val mHost: Host) {
     }
 
     fun handleSelectedFile(result: ActivityResult) {
-        if (result.resultCode != Activity.RESULT_OK || result.data == null) {
-            return
-        }
-
-        val uri = result.data!!.data ?: return
-
-        val context: Context = mHost.eHContext ?: return
-
-        // CRITICAL: Request persistent URI permission IMMEDIATELY when file is selected
-        // This is the key to solving the permission loss issue after app restart
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-            Log.d(TAG, "Successfully obtained persistent URI permission for: $uri")
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Failed to obtain persistent URI permission for: $uri", e)
-            Toast.makeText(context, R.string.archive_permission_lost, Toast.LENGTH_LONG).show()
-            return
-        } catch (e: Exception) {
-            Log.e(TAG, "Unexpected error when obtaining URI permission for: $uri", e)
-            Toast.makeText(context, R.string.import_archive_failed, Toast.LENGTH_SHORT).show()
-            return
-        }
-
-        // Show processing dialog
-        Toast.makeText(context, R.string.import_archive_processing, Toast.LENGTH_LONG).show()
-
-        // Process the archive file in background
-        Thread(Runnable { processArchiveFile(uri) }).start()
-    }
-
-    private fun processArchiveFile(uri: Uri) {
-        val context: Context = mHost.eHContext ?: return
-
-        try {
-            // Verify URI accessibility (permission should already be granted)
+        val gid = reconnectGid
+        reconnectGid = -1L
+        val selected = result.data?.data?.takeIf { result.resultCode == Activity.RESULT_OK } ?: return
+        val context = mHost.eHContext ?: return
+        val manager = mHost.downloadManager ?: return
+        val folder = UniFile.isTreeUri(selected) && selected.pathSegments.size == 2
+        val requested = if (folder) manager.allDownloadInfoList.mapNotNull { it.archiveUri }
+            .filter { it.startsWith("content://") }.map(ArchiveAccess::key).toSet() else emptySet()
+        Toast.makeText(context, R.string.import_archive_processing, Toast.LENGTH_SHORT).show()
+        IoThreadPoolExecutor.instance.execute {
             try {
-                context.contentResolver.openInputStream(uri).use { inputStream ->
-                    if (inputStream == null) {
-                        mHost.runOnUiThread {
-                            Toast.makeText(
-                                context,
-                                R.string.import_archive_failed,
-                                Toast.LENGTH_SHORT
-                            ).show()
+                if (folder) {
+                    val children = ArchiveAccess.children(context, selected, requested)
+                    main.post {
+                        val changes = manager.allDownloadInfoList.mapNotNull { row ->
+                            val key = row.archiveUri?.let(ArchiveAccess::key) ?: return@mapNotNull null
+                            children[key]?.let { row to it }
+                        }.toMap()
+                        if (changes.isEmpty() || (gid >= 0 && changes.keys.none { it.gid == gid })) {
+                            Toast.makeText(context, R.string.archive_not_accessible, Toast.LENGTH_LONG).show()
+                            return@post
                         }
-                        return
+                        withGrant(context, manager, selected) {
+                            ArchiveAccess.relink(context, manager, changes)
+                            context.getString(R.string.archive_folder_reconnected, changes.size)
+                        }
+                    }
+                } else {
+                    val uri = ArchiveAccess.coveredDocument(context, selected) ?: selected
+                    val fileName = getFileName(context, uri)
+                    if (fileName == null || !isValidArchiveFormat(fileName) || !ArchiveAccess.readable(context, uri)) {
+                        main.post { Toast.makeText(context, R.string.import_archive_invalid_format, Toast.LENGTH_LONG).show() }
+                        return@execute
+                    }
+                    main.post {
+                        val previous = manager.findArchive(uri.toString())
+                        if (previous != null && previous.gid != gid && previous.archiveUri == uri.toString() &&
+                            resolverHasGrant(context, uri)) {
+                            Toast.makeText(context, R.string.import_archive_already_imported, Toast.LENGTH_SHORT).show()
+                            return@post
+                        }
+                        val existing = if (gid >= 0) manager.getDownloadInfo(gid) else previous
+                        if ((gid >= 0 && existing == null) || (previous != null && existing !== previous)) {
+                            Toast.makeText(context, R.string.import_archive_failed, Toast.LENGTH_LONG).show()
+                            return@post
+                        }
+                        withGrant(context, manager, uri) {
+                            if (existing != null) {
+                                ArchiveAccess.relink(context, manager, mapOf(existing to uri))
+                            } else {
+                                val row = createArchiveDownloadInfo(uri, fileName)
+                                while (manager.containDownloadInfo(row.gid)) row.gid++
+                                manager.addDownload(listOf(row))
+                            }
+                            context.getString(R.string.import_archive_success)
+                        }
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(TAG, "Cannot access file even with persistent permission", e)
-                mHost.runOnUiThread {
-                    Toast.makeText(
-                        context,
-                        R.string.import_archive_failed,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return
+            } catch (_: Exception) {
+                main.post { Toast.makeText(context, R.string.import_archive_failed, Toast.LENGTH_LONG).show() }
             }
+        }
+    }
 
-            // Get file name
-            var fileName = getFileName(context, uri)
-            if (fileName == null) {
-                fileName = "imported_archive_" + System.currentTimeMillis()
-            }
+    private fun resolverHasGrant(context: Context, uri: Uri): Boolean {
+        val grant = ArchiveAccess.grant(uri)
+        return context.contentResolver.persistedUriPermissions.any { it.uri == grant && it.isReadPermission }
+    }
 
-            // Validate file format
-            if (!isValidArchiveFormat(fileName)) {
-                mHost.runOnUiThread {
-                    Toast.makeText(
-                        context,
-                        R.string.import_archive_invalid_format,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return
-            }
-
-            // Create DownloadInfo for the archive
-            val downloadInfo = createArchiveDownloadInfo(uri, fileName)
-            if (downloadInfo == null) {
-                mHost.runOnUiThread {
-                    Toast.makeText(
-                        context,
-                        R.string.import_archive_failed,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return
-            }
-
-            val downloadManager =
-                mHost.downloadManager
-            // Check if already imported
-            if (downloadManager != null && downloadManager.containDownloadInfo(downloadInfo.gid)) {
-                mHost.runOnUiThread {
-                    Toast.makeText(
-                        context,
-                        R.string.import_archive_already_imported,
-                        Toast.LENGTH_SHORT
-                    ).show()
-                }
-                return
-            }
-
-            // Add to download manager
-            if (downloadManager != null) {
-                val downloadList: MutableList<DownloadInfo?> = ArrayList<DownloadInfo?>()
-                downloadList.add(downloadInfo)
-                downloadManager.addDownload(downloadList)
-                mHost.runOnUiThread {
-                    Toast.makeText(context, R.string.import_archive_success, Toast.LENGTH_SHORT)
-                        .show()
-                    mHost.updateForLabel()
-                    mHost.updateView()
-                }
-            }
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to process archive file", e)
-            mHost.runOnUiThread {
-                Toast.makeText(
-                    context,
-                    R.string.import_archive_failed,
-                    Toast.LENGTH_SHORT
-                ).show()
-            }
+    private fun withGrant(context: Context, manager: DownloadManager, uri: Uri, save: () -> String) {
+        val grant = ArchiveAccess.grant(uri)
+        val resolver = context.contentResolver
+        val alreadyHeld = resolverHasGrant(context, uri)
+        val message = try {
+            if (!alreadyHeld) resolver.takePersistableUriPermission(grant, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            save()
+        } catch (_: Exception) {
+            if (!alreadyHeld) ArchiveAccess.releaseUnused(context, listOf(grant.toString()), manager.allDownloadInfoList)
+            Toast.makeText(context, R.string.import_archive_failed, Toast.LENGTH_LONG).show()
+            return
+        }
+        Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        if (mHost.eHContext != null) {
+            mHost.updateForLabel()
+            mHost.updateView()
         }
     }
 
@@ -223,37 +233,15 @@ class DownloadArchiveImporter(private val mHost: Host) {
                 lowerName.endsWith(".cbz") || lowerName.endsWith(".cbr")
     }
 
-    private fun createArchiveDownloadInfo(uri: Uri, fileName: String): DownloadInfo? {
-        try {
-            val downloadInfo = DownloadInfo()
-            downloadInfo.gid = System.currentTimeMillis() // Use timestamp as unique ID
-            downloadInfo.token = ""
-            downloadInfo.title = fileName.replace("\\.[^.]*$".toRegex(), "") // Remove extension
-            downloadInfo.titleJpn = null
-            downloadInfo.thumb = null // No thumbnail for imported archives
-            downloadInfo.category =
-                EhUtils.UNKNOWN // Keep as UNKNOWN, will be handled in display logic
-            downloadInfo.posted = null
-            downloadInfo.uploader = "Local Archive"
-            downloadInfo.rating = -1.0f // Keep default rating to not affect other downloads
-            downloadInfo.state = DownloadInfo.STATE_FINISH
-            downloadInfo.legacy = 0
-            downloadInfo.time = System.currentTimeMillis()
-            downloadInfo.label = null
-            downloadInfo.total = 0 // Will be set by archive provider
-            downloadInfo.finished = 0
-
-            // Store the URI in the archiveUri field - this is the key identifier
-            downloadInfo.archiveUri = uri.toString()
-
-            return downloadInfo
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to create DownloadInfo", e)
-            return null
-        }
-    }
-
-    companion object {
-        private val TAG: String = DownloadArchiveImporter::class.java.getSimpleName()
+    private fun createArchiveDownloadInfo(uri: Uri, fileName: String) = DownloadInfo().apply {
+        gid = System.currentTimeMillis()
+        token = ""
+        title = fileName.substringBeforeLast('.')
+        category = EhUtils.UNKNOWN
+        uploader = "Local Archive"
+        rating = -1f
+        state = DownloadInfo.STATE_FINISH
+        time = gid
+        archiveUri = uri.toString()
     }
 }

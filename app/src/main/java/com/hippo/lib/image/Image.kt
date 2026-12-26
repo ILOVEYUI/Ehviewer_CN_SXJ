@@ -30,7 +30,6 @@ class Image private constructor(
     source: FileInputStream?,
     drawable: Drawable? = null,
     val hardware: Boolean = false,
-    val release: () -> Unit? = {},
 ) {
     private var mObtainedDrawable: Drawable?
     private var mBitmap: Bitmap? = null
@@ -136,13 +135,18 @@ class Image private constructor(
         (mObtainedDrawable as? BitmapDrawable)?.bitmap?.width ?: mObtainedDrawable!!.intrinsicWidth
     val height = (mObtainedDrawable as? BitmapDrawable)?.bitmap?.height
         ?: mObtainedDrawable!!.intrinsicHeight
-    val isRecycled = mObtainedDrawable == null
+    val isRecycled: Boolean
+        @Synchronized get() = mObtainedDrawable == null ||
+                (mObtainedDrawable as? BitmapDrawable)?.bitmap?.isRecycled == true
+
+    // A Drawable handed to an ImageView may outlive the memory cache.
+    private var sharedWithView = false
 
     private var started = false
 
     @Synchronized
     fun recycle() {
-        if (mObtainedDrawable == null) return
+        if (mObtainedDrawable == null || mReferences > 0 || sharedWithView) return
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             if (mObtainedDrawable is AnimatedImageDrawable) {
                 (mObtainedDrawable as AnimatedImageDrawable?)?.stop()
@@ -155,7 +159,6 @@ class Image private constructor(
         mObtainedDrawable = null
         mBitmap?.recycle()
         mBitmap = null
-        release()
     }
 
     private fun prepareBitmap() {
@@ -180,18 +183,21 @@ class Image private constructor(
 
     @Synchronized
     fun release() {
-        --mReferences
-        if (mReferences <= 0 && isRecycled) {
-            recycle()
-        }
+        if (mReferences == 0) return
+        mReferences--
+        if (mReferences == 0) recycle()
     }
 
+    @Synchronized
     fun getDrawable(): Drawable {
-        check(obtain()) { "Recycled!" }
-        return mObtainedDrawable as Drawable
+        check(!isRecycled) { "Recycled!" }
+        sharedWithView = true
+        return checkNotNull(mObtainedDrawable)
     }
 
+    @Synchronized
     fun texImage(init: Boolean, offsetX: Int, offsetY: Int, width: Int, height: Int) {
+        if (isRecycled) return
         check(!hardware) { "Hardware buffer cannot be used in glgallery" }
         try {
             val bitmap: Bitmap = if (animated) {
@@ -228,11 +234,11 @@ class Image private constructor(
         }
     }
 
+    @Synchronized
     fun start() {
-        if (!started) {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
-                (mObtainedDrawable as AnimatedImageDrawable?)?.start()
-            }
+        if (!started && !isRecycled && Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            (mObtainedDrawable as? AnimatedImageDrawable)?.start()
+            started = true
         }
     }
 

@@ -18,13 +18,12 @@ package com.hippo.ehviewer.widget;
 
 import android.animation.ValueAnimator;
 import android.content.Context;
-import android.os.Build;
 import android.util.AttributeSet;
 import android.view.View;
 import androidx.annotation.Nullable;
 import androidx.coordinatorlayout.widget.CoordinatorLayout;
 import androidx.core.view.ViewCompat;
-import com.google.android.material.snackbar.Snackbar;
+import com.google.android.material.snackbar.BaseTransientBottomBar;
 import com.hippo.drawerlayout.DrawerLayout;
 import com.hippo.ehviewer.R;
 import com.hippo.lib.yorozuya.AnimationUtils;
@@ -72,21 +71,22 @@ public class EhDrawerLayout extends DrawerLayout {
     }
 
     public static class Behavior extends CoordinatorLayout.Behavior<EhDrawerLayout> {
-        // We only support the FAB <> Snackbar shift movement on Honeycomb and above. This is
-        // because we can use view translation properties which greatly simplifies the code.
-        private static final boolean SNACKBAR_BEHAVIOR_ENABLED = Build.VERSION.SDK_INT >= 11;
+        private static boolean isSnackbar(View view) {
+            return view.getLayoutParams() instanceof CoordinatorLayout.LayoutParams
+                    && ((CoordinatorLayout.LayoutParams) view.getLayoutParams()).getBehavior()
+                    instanceof BaseTransientBottomBar.Behavior;
+        }
 
         @Override
         public boolean layoutDependsOn(CoordinatorLayout parent,
                 EhDrawerLayout child, View dependency) {
-            // We're dependent on all SnackbarLayouts (if enabled)
-            return SNACKBAR_BEHAVIOR_ENABLED && dependency instanceof Snackbar.SnackbarLayout;
+            return isSnackbar(dependency);
         }
 
         @Override
         public boolean onDependentViewChanged(CoordinatorLayout parent, EhDrawerLayout child,
                 View dependency) {
-            if (dependency instanceof Snackbar.SnackbarLayout) {
+            if (isSnackbar(dependency)) {
                 for (int i = 0, n = child.getAboveSnackViewCount(); i < n; i++) {
                     View view = child.getAboveSnackViewAt(i);
                     updateChildTranslationForSnackbar(parent, child, view);
@@ -152,7 +152,7 @@ public class EhDrawerLayout extends DrawerLayout {
             final List<View> dependencies = parent.getDependencies(child);
             for (int i = 0, z = dependencies.size(); i < z; i++) {
                 final View view = dependencies.get(i);
-                if (view instanceof Snackbar.SnackbarLayout && parent.doViewsOverlap(child, view)) {
+                if (isSnackbar(view) && parent.doViewsOverlap(child, view)) {
                     minOffset = Math.min(minOffset,
                             ViewCompat.getTranslationY(view) - view.getHeight());
                 }

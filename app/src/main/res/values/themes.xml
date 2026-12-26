@@ -18,13 +18,15 @@
     <!-- ========== -->
     <!-- Base Theme -->
     <!-- ========== -->
-    <style name="BaseTheme" parent="Theme.MaterialComponents.Light">
+    <style name="NavigationThemeLight" parent="Theme.MaterialComponents.Light" />
+    <style name="NavigationThemeDark" parent="Theme.MaterialComponents" />
+
+    <style name="BaseTheme" parent="NavigationThemeLight">
         <item name="colorPrimary">@color/colorPrimary</item>
 
         <item name="popupWindowStyle">@color/popupWindow_background_light</item>
         <item name="android:navigationBarColor">@color/white</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
-        <item name="android:windowLightNavigationBar">true</item>
         <item name="buttonStyle">@style/ThemeChangeButtonStyleLight</item>
 
         <item name="android:windowBackground">@color/white</item>
@@ -86,7 +88,7 @@
     <!-- =============== -->
     <!-- Base Dark Theme -->
     <!-- =============== -->
-    <style name="BaseTheme.Dark" parent="Theme.MaterialComponents">
+    <style name="BaseTheme.Dark" parent="NavigationThemeDark">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@color/grey_900</item>
         <item name="colorAccent">@color/colorPrimary</item>
@@ -96,7 +98,6 @@
         <item name="popupWindowStyle">@color/popupWindow_background_dark</item>
         <item name="android:navigationBarColor">@color/grey_850</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
-        <item name="android:windowLightNavigationBar">false</item>
         <item name="buttonStyle">@style/ThemeChangeButtonStyleDark</item>
 
         <item name="android:windowBackground">@color/grey_850</item>
@@ -152,7 +153,7 @@
     <!-- =============== -->
     <!-- Base Black Theme -->
     <!-- =============== -->
-    <style name="BaseTheme.Black" parent="Theme.MaterialComponents">
+    <style name="BaseTheme.Black" parent="NavigationThemeDark">
         <item name="colorPrimary">@color/colorPrimary</item>
         <item name="colorPrimaryDark">@android:color/black</item>
         <item name="colorAccent">@color/colorPrimary</item>
@@ -162,7 +163,6 @@
         <item name="popupWindowStyle">@color/popupWindow_background_black</item>
         <item name="android:navigationBarColor">@android:color/black</item>
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
-        <item name="android:windowLightNavigationBar">false</item>
         <item name="buttonStyle">@style/ThemeChangeButtonStyleBlack</item>
 
         <item name="android:windowBackground">@android:color/black</item>

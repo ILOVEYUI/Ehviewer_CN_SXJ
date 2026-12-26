@@ -170,7 +170,7 @@ class SingleDocumentFile extends UniFile {
     @Override
     public UniRandomAccessFile createRandomAccessFile(String mode) throws IOException {
         // Check file
-        if (!ensureFile()) {
+        if ("r".equals(mode) ? !isFile() : !ensureFile()) {
             throw new IOException("Can't make sure it is file");
         }
         return FileDescriptorRandomAccessFile.create(mContext, mUri, mode);

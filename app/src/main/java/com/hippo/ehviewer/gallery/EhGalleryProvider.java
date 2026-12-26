@@ -188,6 +188,7 @@ public class EhGalleryProvider extends GalleryProvider2 implements SpiderQueen.O
 
     @Override
     public void onPageSuccess(int index, int finished, int downloaded, int total) {
+        removeCache(index);
         notifyDataChanged(index);
     }
 

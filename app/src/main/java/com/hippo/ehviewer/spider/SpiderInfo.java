@@ -290,9 +290,15 @@ public class SpiderInfo {
     }
 
     public void write(@NonNull OutputStream os) {
-        OutputStreamWriter writer = null;
         try {
-            writer = new OutputStreamWriter(os);
+            writeChecked(os);
+        } catch (IOException e) {
+            android.util.Log.w("SpiderInfo", "Cannot write gallery metadata", e);
+        }
+    }
+
+    private void writeChecked(OutputStream os) throws IOException {
+        try (OutputStreamWriter writer = new OutputStreamWriter(os)) {
             writer.write(VERSION_STR);
             writer.write(Integer.toString(VERSION));
             writer.write("\n");
@@ -322,11 +328,6 @@ public class SpiderInfo {
                 writer.write("\n");
             }
             writer.flush();
-        } catch (IOException e) {
-            // Ignore
-        } finally {
-            IOUtils.closeQuietly(writer);
-            IOUtils.closeQuietly(os);
         }
     }
 
@@ -338,12 +339,31 @@ public class SpiderInfo {
         this.previewPerPage = newInfo.previewPerPage;this.previewPages = newInfo.previewPages;
     }
 
+    /** Never replace readable resume metadata with a failed or partial write. */
+    public synchronized void writeToDirectory(UniFile directory) throws IOException {
+        String id = java.util.UUID.randomUUID().toString();
+        UniFile pending = directory.createFile("eh-" + id + ".part");
+        if (pending == null) throw new IOException("Cannot create page metadata");
+        boolean published = false;
+        try {
+            writeChecked(pending.openOutputStream());
+            SpiderInfo check = readHeader(pending);
+            if (check == null || check.gid != gid || check.pages != pages ||
+                    check.startPage != Math.max(0, startPage) || !check.token.equals(token)) {
+                throw new IOException("Incomplete gallery metadata");
+            }
+            ImageFiles.publish(directory, pending, SPIDER_INFO_FILENAME, id);
+            published = true;
+        } finally {
+            if (!published) ImageFiles.discard(pending);
+        }
+    }
+
     public synchronized void writeNewSpiderInfoToLocal(@NonNull SpiderDen spiderDen, Context context) {
         UniFile downloadDir = spiderDen.getDownloadDir();
         if (downloadDir != null) {
-            UniFile file = downloadDir.createFile(SPIDER_INFO_FILENAME);
             try {
-                write(file.openOutputStream());
+                writeToDirectory(downloadDir);
             } catch (Throwable e) {
                 ExceptionUtils.throwIfFatal(e);
                 // Ignore

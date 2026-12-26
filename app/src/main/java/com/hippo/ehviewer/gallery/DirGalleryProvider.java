@@ -27,6 +27,7 @@ import com.hippo.lib.image.Image;
 //import com.hippo.lib.image.Image1;
 import com.hippo.unifile.FilenameFilter;
 import com.hippo.unifile.UniFile;
+import com.hippo.ehviewer.spider.ImageFiles;
 import com.hippo.util.NaturalComparator;
 import com.hippo.lib.yorozuya.FileUtils;
 import com.hippo.lib.yorozuya.IOUtils;
@@ -152,23 +153,12 @@ public class DirGalleryProvider extends GalleryProvider2 implements Runnable {
 
         UniFile src = fileList[index];
         String extension = FileUtils.getExtensionFromFilename(src.getName());
-        UniFile dst = dir.subFile(null != extension ? filename + "." + extension : filename);
-        if (null == dst) {
+        String name = extension == null ? filename : filename + "." + extension;
+        try (InputStream input = src.openInputStream()) {
+            long size = src.length();
+            return ImageFiles.write(dir, name, input, size > 0 ? size : -1L, null);
+        } catch (IOException | SecurityException e) {
             return null;
-        }
-
-        InputStream is = null;
-        OutputStream os = null;
-        try {
-            is = src.openInputStream();
-            os = dst.openOutputStream();
-            IOUtils.copy(is, os);
-            return dst;
-        } catch (IOException e) {
-            return null;
-        } finally {
-            IOUtils.closeQuietly(is);
-            IOUtils.closeQuietly(os);
         }
     }
 

@@ -18,6 +18,8 @@ package com.hippo.unifile;
 
 import android.content.Context;
 import android.net.Uri;
+import android.provider.DocumentsContract;
+import android.database.Cursor;
 import android.text.TextUtils;
 import android.util.Log;
 import android.webkit.MimeTypeMap;
@@ -253,6 +255,22 @@ class TreeDocumentFile extends UniFile {
     }
 
     @Override
+    public boolean confirmsMissingChild(String name) {
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(mUri,
+                DocumentsContract.getDocumentId(mUri));
+        try (Cursor rows = mContext.getContentResolver().query(children,
+                new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null)) {
+            if (rows == null || rows.getExtras().getBoolean(DocumentsContract.EXTRA_LOADING, false)) return false;
+            while (rows.moveToNext()) {
+                if (rows.isNull(0) || name.equals(rows.getString(0))) return false;
+            }
+            return true;
+        } catch (RuntimeException unavailable) {
+            return false;
+        }
+    }
+
+    @Override
     public boolean renameTo(String displayName) {
         final Uri result = DocumentsContractApi21.renameTo(mContext, mUri, displayName);
         if (result != null) {
@@ -285,7 +303,7 @@ class TreeDocumentFile extends UniFile {
     @Override
     public UniRandomAccessFile createRandomAccessFile(String mode) throws IOException {
         // Check file
-        if (!ensureFile()) {
+        if ("r".equals(mode) ? !isFile() : !ensureFile()) {
             throw new IOException("Can't make sure it is file");
         }
 

@@ -42,6 +42,7 @@ import com.hippo.ehviewer.R;
 import com.hippo.ehviewer.Settings;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.download.DownloadManager;
+import com.hippo.ehviewer.dao.DownloadInfo;
 import com.hippo.ehviewer.ui.CommonOperations;
 import com.hippo.ehviewer.ui.DirPickerActivity;
 import com.hippo.unifile.UniFile;
@@ -382,8 +383,14 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
                 if (resultCode == Activity.RESULT_OK) {
                     Uri treeUri = data.getData();
                     if (treeUri != null) {
-                        requireActivity().getContentResolver().takePersistableUriPermission(
-                                treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                        try {
+                            requireActivity().getContentResolver().takePersistableUriPermission(
+                                    treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
+                        } catch (SecurityException e) {
+                            Toast.makeText(getActivity(), R.string.settings_download_cant_get_download_location,
+                                    Toast.LENGTH_SHORT).show();
+                            return;
+                        }
                         UniFile uniFile = UniFile.fromTreeUri(getActivity(), treeUri);
                         if (uniFile != null) {
                             Settings.putDownloadLocation(uniFile);
@@ -463,11 +470,14 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
 
         private final WeakReference<DownloadFragment> mFragment;
         private final Uri mUri;
+        private final android.content.Context mApp;
+        private List<DownloadInfo> mImported = java.util.Collections.emptyList();
         private ProgressDialog mProgressDialog;
 
         public ImportDownloadTask(DownloadFragment fragment, Uri uri) {
             mFragment = new WeakReference<>(fragment);
             mUri = uri;
+            mApp = fragment.requireContext().getApplicationContext();
         }
 
         @Override
@@ -486,12 +496,8 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
 
         @Override
         protected Integer doInBackground(Void... voids) {
-            DownloadFragment fragment = mFragment.get();
-            if (fragment == null || fragment.getActivity() == null || mUri == null) {
-                return 0;
-            }
-
-            try (InputStream is = fragment.requireActivity().getContentResolver().openInputStream(mUri)) {
+            if (mUri == null) return 0;
+            try (InputStream is = mApp.getContentResolver().openInputStream(mUri)) {
                 if (is == null) {
                     return 0;
                 }
@@ -508,21 +514,11 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
                     }
                 }
 
-                DownloadManager downloadManager = EhApplication.getDownloadManager(fragment.requireActivity());
-                int importCount = 0;
-                int total = galleryInfos.size();
-                publishProgress(0, total);
-
-                for (int i = 0; i < total; i++) {
-                    GalleryInfo gi = galleryInfos.get(i);
-                    if (downloadManager.getDownloadInfo(gi.gid) == null) {
-                        downloadManager.addDownload(gi, null);
-                        importCount++;
-                    }
-                    publishProgress(i + 1, total);
-                }
-                return importCount;
-            } catch (IOException e) {
+                publishProgress(0, galleryInfos.size());
+                mImported = EhDB.importDownloadList(galleryInfos);
+                publishProgress(galleryInfos.size(), galleryInfos.size());
+                return mImported.size();
+            } catch (IOException | RuntimeException e) {
                 return 0;
             }
         }
@@ -537,6 +533,9 @@ public class DownloadFragment extends PreferenceFragmentCompat implements
 
         @Override
         protected void onPostExecute(Integer result) {
+            if (!mImported.isEmpty()) {
+                EhApplication.getDownloadManager(mApp).onDatabaseImported(java.util.Collections.emptyList(), mImported);
+            }
             DownloadFragment fragment = mFragment.get();
             if (mProgressDialog != null) {
                 // 检查 Fragment 是否仍然附加到 Activity，避免在 Activity 销毁后关闭对话框导致崩溃

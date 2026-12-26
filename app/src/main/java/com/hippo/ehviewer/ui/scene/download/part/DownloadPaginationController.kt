@@ -45,10 +45,9 @@ class DownloadPaginationController(private val mHost: Host) {
     @JvmField
     var indexPage: Int = 1
     @JvmField
-    var pageSize: Int = 1
+    var pageSize: Int = 50
     var isCanPagination: Boolean = true
-    @JvmField
-    val paginationSize: Int = 500
+    private val paginationSize = 500
     @JvmField
     val perPageCountChoices: IntArray = intArrayOf(50, 100, 200, 300, 500)
 
@@ -59,7 +58,6 @@ class DownloadPaginationController(private val mHost: Host) {
 
     private var doNotScroll = false
     var isNeedInitPage: Boolean = false
-    private var needInitPageSize = false
 
     fun bindPageChangeListener(
         adapter: RecyclerView.Adapter<*>?,
@@ -71,44 +69,50 @@ class DownloadPaginationController(private val mHost: Host) {
         )
         myPageChangeListener!!.pageChangeCallback = object : PageChangeCallback {
             override fun onPageChanged(newIndexPage: Int) {
+                if (recyclerView?.isInCustomChoice == true) recyclerView.outOfCustomChoiceMode()
                 indexPage = newIndexPage
                 queryUnreadSpiderInfo()
             }
 
             override fun onPageSizeChanged(newPageSize: Int) {
-                pageSize = newPageSize
+                if (recyclerView?.isInCustomChoice == true) recyclerView.outOfCustomChoiceMode()
+                pageSize = newPageSize.coerceAtLeast(1)
                 queryUnreadSpiderInfo()
             }
         }
     }
 
-    fun positionInList(position: Int): Int {
-        val list = mHost.list
-        if (list != null && list.size > paginationSize && this.isCanPagination) {
-            return position + pageSize * (indexPage - 1)
-        }
-        return position
+    private fun paged(size: Int) = isCanPagination && size >= paginationSize
+
+    private fun firstIndex(size: Int): Int {
+        val last = if (paged(size)) (size - 1) / pageSize + 1 else 1
+        indexPage = indexPage.coerceIn(1, last)
+        return pageSize * (indexPage - 1)
     }
+
+    fun positionInList(position: Int) = firstIndex(mHost.list?.size ?: 0) + position
 
     fun listIndexInPage(position: Int): Int {
-        val list = mHost.list
-        if (list != null && list.size > paginationSize && this.isCanPagination) {
-            return position % pageSize
-        }
-        return position
+        val local = position - firstIndex(mHost.list?.size ?: 0)
+        return if (local in 0 until pageItemCount) local else RecyclerView.NO_POSITION
     }
 
+    val pageItemCount: Int
+        get() {
+            val size = mHost.list?.size ?: 0
+            val start = firstIndex(size)
+            return if (paged(size)) min(pageSize, size - start) else size
+        }
+
     fun updatePaginationIndicator() {
-        val list = mHost.list
-        if (this.paginationIndicator == null || list == null) {
+        val size = mHost.list?.size ?: 0
+        firstIndex(size)
+        val indicator = paginationIndicator ?: return
+        if (!paged(size)) {
+            indicator.visibility = View.GONE
             return
         }
-        if (list.size < paginationSize || !this.isCanPagination) {
-            paginationIndicator!!.visibility = View.GONE
-            return
-        }
-        paginationIndicator!!.visibility = View.VISIBLE
-        needInitPageSize = true
+        indicator.visibility = View.VISIBLE
         // 先挂上监听并同步当前页，初始化回调才能清掉同页回声，而不是把标记留到下次翻页
         if (myPageChangeListener != null) {
             myPageChangeListener!!.indexPage = indexPage
@@ -120,7 +124,7 @@ class DownloadPaginationController(private val mHost: Host) {
         paginationIndicator!!.initPaginationIndicator(
             pageSize,
             perPageCountChoices,
-            list.size,
+            size,
             indexPage
         )
         isNeedInitPage = false
@@ -186,19 +190,9 @@ class DownloadPaginationController(private val mHost: Host) {
 
     val currentPageList: MutableList<DownloadInfo>
         get() {
-            val list = mHost.list ?: return mutableListOf<DownloadInfo>()
-            if (list.size > paginationSize && this.isCanPagination) {
-                var from = pageSize * (indexPage - 1)
-                if (from < 0) {
-                    from = 0
-                }
-                if (from >= list.size) {
-                    return mutableListOf<DownloadInfo>()
-                }
-                val to = min(from + pageSize, list.size)
-                return list.subList(from, to)
-            }
-            return list
+            val list = mHost.list ?: return mutableListOf()
+            val start = firstIndex(list.size)
+            return if (paged(list.size)) list.subList(start, start + pageItemCount) else list
         }
 
     fun trimSpiderInfoMapToCurrentPage() {
@@ -211,13 +205,12 @@ class DownloadPaginationController(private val mHost: Host) {
     }
 
     fun queryUnreadSpiderInfo() {
-        val list = mHost.list ?: return
         trimSpiderInfoMapToCurrentPage()
         val pageList = this.currentPageList
         val requestList: MutableList<DownloadInfo> = ArrayList<DownloadInfo>()
-        for (i in pageList.indices) {
-            val info = pageList[i]
-            if (!spiderInfoMap.containsKey(info.gid) || spiderInfoMap[info.gid] == null) {
+        for (info in pageList) {
+            if (info.archiveUri?.startsWith("content://") == true) continue
+            if (spiderInfoMap[info.gid] == null) {
                 requestList.add(info)
             }
         }
@@ -251,15 +244,15 @@ class DownloadPaginationController(private val mHost: Host) {
     @SuppressLint("NotifyDataSetChanged")
     fun initPage(position: Int) {
         val list = mHost.list
-        if (list != null && list.size > paginationSize && this.isCanPagination) {
+        if (list != null && paged(list.size)) {
             indexPage = position / pageSize + 1
         }
         doNotScroll = true
         if (this.paginationIndicator != null) {
             paginationIndicator!!.skip2Pos(indexPage)
         }
-        val recyclerView = mHost.recyclerView
-        recyclerView!!.scrollToPosition(listIndexInPage(position))
+        val local = listIndexInPage(position)
+        if (local >= 0) mHost.recyclerView?.scrollToPosition(local)
     }
 
     fun getPageSizePos(pageSize: Int): Int {

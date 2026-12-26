@@ -21,6 +21,9 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.res.Resources;
 import android.os.Bundle;
+import android.net.Uri;
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.Message;
@@ -60,6 +63,10 @@ public class AdvancedFragment extends BasePreferenceFragmentCompat
     private static final String KEY_WIFI_CLIENT = "wifi_client";
 
     private final DbSyncHandle dbSyncHandle = new DbSyncHandle(Looper.getMainLooper());
+    private final ActivityResultLauncher<String[]> backupPicker =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri != null && isAdded()) showProgress(requireContext(), uri);
+            });
 
     private Context context;
 
@@ -99,7 +106,6 @@ public class AdvancedFragment extends BasePreferenceFragmentCompat
                 return clearMemoryCache();
             case KEY_IMPORT_DATA:
                 importData(getActivity());
-                getActivity().setResult(Activity.RESULT_OK);
                 return true;
             case KEY_WIFI_SERVER:
                 return gotoWiFiServerActivity();
@@ -147,32 +153,33 @@ public class AdvancedFragment extends BasePreferenceFragmentCompat
         return true;
     }
 
-    private boolean importData(final Context context) {
-        final File dir = AppConfig.getExternalDataDir();
-        if (null == dir) {
-            Toast.makeText(context, R.string.cant_get_data_dir, Toast.LENGTH_SHORT).show();
-            return false;
-        }
-        final String[] files = dir.list();
-        if (null == files || files.length <= 0) {
-            Toast.makeText(context, R.string.cant_find_any_data, Toast.LENGTH_SHORT).show();
-            return false;
+    private void importData(Context context) {
+        File dir = AppConfig.getExternalDataDir();
+        String[] files = dir == null ? null : dir.list((parent, name) -> name.endsWith(".db"));
+        if (files == null || files.length == 0) {
+            pickBackup();
+            return;
         }
         Arrays.sort(files);
-        new AlertDialog.Builder(context).setItems(files, (dialog, which) -> {
-            dialog.dismiss();
-            showProgress(context, dir, files, which);
-        }).show();
-        return false;
+        new AlertDialog.Builder(context)
+                .setItems(files, (dialog, which) -> showProgress(context, Uri.fromFile(new File(dir, files[which]))))
+                .setNeutralButton(R.string.archive_pick_file, (dialog, which) -> pickBackup())
+                .show();
     }
 
-    private void showProgress(final Context context, File dir, String[] files, int which) {
+    private void pickBackup() {
+        try {
+            backupPicker.launch(new String[]{"*/*"});
+        } catch (android.content.ActivityNotFoundException e) {
+            Toast.makeText(requireContext(), R.string.error_cant_find_activity, Toast.LENGTH_SHORT).show();
+        }
+    }
 
-        File file = new File(dir, files[which]);
+    private void showProgress(Context context, Uri uri) {
         ProgressHelper.showDialog(context, context.getString(R.string.loading_db_file));
         new Thread(
                 () -> {
-                    String error = EhDB.importDB(context, file, dbSyncHandle);
+                    String error = EhDB.importDB(context.getApplicationContext(), uri, dbSyncHandle);
                     Message message = new Message();
                     Bundle bundle = new Bundle();
                     bundle.putString("error", error);
@@ -211,6 +218,7 @@ public class AdvancedFragment extends BasePreferenceFragmentCompat
                     return;
                 }
                 if (null == error) {
+                    if (getActivity() != null) getActivity().setResult(Activity.RESULT_OK);
                     error = context.getString(R.string.settings_advanced_import_data_successfully);
                 }
 

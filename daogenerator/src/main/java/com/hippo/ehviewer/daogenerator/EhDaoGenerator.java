@@ -29,10 +29,9 @@ import java.io.FileWriter;
 public class EhDaoGenerator {
 
     private static final String PACKAGE = "com.hippo.ehviewer.dao";
-    private static final String OUT_DIR = "app/src/main/java";
-    private static final String DELETE_DIR = OUT_DIR+"/com/hippo/ehviewer/dao";
-
-    private static final int VERSION = 6;
+    // Preview only. The application DAO files also contain manually maintained methods.
+    private static final String OUT_DIR = "build/generated/dao-preview";
+    private static final int VERSION = 8;
 
     private static final String DOWNLOAD_INFO_PATH = OUT_DIR+"/com/hippo/ehviewer/dao/DownloadInfo.java";
     private static final String HISTORY_INFO_PATH = OUT_DIR+"/com/hippo/ehviewer/dao/HistoryInfo.java";
@@ -45,14 +44,10 @@ public class EhDaoGenerator {
 
 
     public static void generate() throws Exception {
-        Utilities.deleteContents(new File(DELETE_DIR));
-        File absFile = new File("");
-        String absPath = absFile.getAbsolutePath()+"/"+OUT_DIR;
-        File outDir = new File(absPath);
-        if(!outDir.delete()){
-            outDir.deleteOnExit();
+        File outDir = new File(OUT_DIR);
+        if (!outDir.mkdirs() && !outDir.isDirectory()) {
+            throw new java.io.IOException("Cannot create DAO preview directory");
         }
-        outDir.mkdirs();
 
         Schema schema = new Schema(VERSION, PACKAGE);
         addGalleryTags(schema);
@@ -192,6 +187,7 @@ public class EhDaoGenerator {
         entity.addIntProperty("legacy").notNull();
         entity.addLongProperty("time").notNull();
         entity.addStringProperty("label");
+        entity.addStringProperty("archiveUri");
     }
 
     private static void addDownloadLabel(Schema schema) {

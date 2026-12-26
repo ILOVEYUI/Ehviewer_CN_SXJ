@@ -1,3 +1,33 @@
+# EhViewer+ 自用增强版
+
+本分支基于 [xiaojieonly/Ehviewer_CN_SXJ](https://github.com/xiaojieonly/Ehviewer_CN_SXJ/tree/b97720021b6c92dc6042c0169a282c1bedd9b3d3)，沿用原有界面、阅读手势和下载入口。当前版本为 **2.0.2.11.1**，应用 ID 为 `com.iloveyui.ehviewer`，可与原版分开安装。原作者、版权和许可证信息保留在下方。
+
+## 使用与迁移
+
+- 公共存储下的默认目录是 `EhViewerPlus`。未授予公共存储权限时使用本应用的专属目录。升级时请使用相同签名的 APK。
+- 从原版迁移前先导出数据并保留原始图片。进入增强版的「设置 → 高级 → 导入数据」，可通过系统文件选择器打开原版导出的 `.db`。数据库只包含记录，不含图片和 ZIP 内容。
+- 在下载设置中指定已有的下载目录，或先复制一份再指向副本。若两个应用指向同一目录，避免同时对同一画廊做下载、刷新或删除操作。
+- 压缩包失去读取权限时点击该条目，选择原文件或其所在文件夹。对已关联的目录，按同一文档提供器和文档 ID 恢复可读的直接子文件。换机后标识发生变化的文件可逐个重新关联。
+- 档案下载在全部页面写完后才显示完成。导入失败会保留 ZIP，处理好空间或权限后点「继续」可重试导入。导入过程中暂时禁用暂停和取消。
+- 本版移除了 Firebase Analytics 与 Crashlytics。隐私页仍保留统计说明，不再提示加入统计。
+
+## 构建和验证
+
+使用 JDK 21、Android SDK 35、Build Tools 36.0.0、NDK 28.2.13676358 和 CMake 3.22.1。使用项目中的 Gradle Wrapper。
+
+```sh
+./gradlew :app:testAppReleaseDebugUnitTest :app:lintAppReleaseDebug :app:assembleAppReleaseDebug
+./gradlew :app:assembleAppReleaseRelease
+```
+
+Windows 下使用 `gradlew.bat`。正式版构建产物需要用自己的 Android 签名密钥签名。密钥、口令和本地测试数据均不随源码分发。
+
+## 上游项目说明与历史
+
+以下下载入口、更新记录及支持信息来自上游项目，指向上游版本。
+
+---
+
 # EhViewer
 ## 本APP有且仅在Github更新，所有自诩“官网”的均属虚假信息，请注意甄别
 

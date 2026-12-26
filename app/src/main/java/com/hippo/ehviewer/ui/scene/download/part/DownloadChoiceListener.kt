@@ -25,7 +25,11 @@ import com.hippo.widget.FabLayout
 /**
  * 下载列表多选模式。
  */
-class DownloadChoiceListener(private val mHost: Host) : CustomChoiceListener {
+class DownloadChoiceListener(
+    private val mHost: Host,
+    private val actions: DownloadBatchActions,
+    private val pagination: DownloadPaginationController
+) : CustomChoiceListener {
     interface Host {
         val recyclerView: MyEasyRecyclerView?
 
@@ -37,6 +41,7 @@ class DownloadChoiceListener(private val mHost: Host) : CustomChoiceListener {
     }
 
     override fun onIntoCustomChoice(view: EasyRecyclerView?) {
+        actions.beginSelection(pagination.currentPageList)
         val recyclerView = mHost.recyclerView
         if (recyclerView != null) {
             recyclerView.setOnItemLongClickListener(null)
@@ -53,6 +58,7 @@ class DownloadChoiceListener(private val mHost: Host) : CustomChoiceListener {
     }
 
     override fun onOutOfCustomChoice(view: EasyRecyclerView?) {
+        actions.endSelection()
         val recyclerView = mHost.recyclerView
         recyclerView?.setOnItemLongClickListener(mHost.itemLongClickListener)
         val fabLayout = mHost.fabLayout

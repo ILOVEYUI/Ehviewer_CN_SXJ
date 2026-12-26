@@ -13,6 +13,7 @@ import android.os.Bundle
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.hippo.ehviewer.R
+import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.ui.MainActivity
 import com.hippo.ehviewer.ui.scene.gallery.detail.GalleryDetailScene
 import com.hippo.lib.yorozuya.FileUtils
@@ -49,8 +50,15 @@ class ArchiverDownloadService : Service() {
             stopSelfIfNeeded()
             return START_NOT_STICKY
         }
+        if (intent.hasExtra(EXTRA_TASK_ID)) {
+            val gid = intent.getLongExtra(EXTRA_GID, -1)
+            if (intent.getLongExtra(EXTRA_TASK_ID, -1) != Settings.getArchiverDownloadId(gid)) {
+                return START_NOT_STICKY
+            }
+        }
         when (intent.action) {
             ACTION_STOP -> {
+                if (ArchiverDownloader.getInstance(this)?.hasRunningTasks() == true) return START_STICKY
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                     stopForeground(STOP_FOREGROUND_REMOVE)
                 } else {
@@ -163,6 +171,10 @@ class ArchiverDownloadService : Service() {
                 PENDING_INTENT_FLAGS
             )
             builder.setContentIntent(contentIntent)
+            if (ArchiverDownloader.getInstance(this)?.getProgress(gid)?.importing == true) {
+                return builder.setContentText(getString(R.string.import_archive_processing))
+                    .setProgress(0, 0, true).build()
+            }
             if (paused) {
                 builder.addAction(
                     R.drawable.ic_play_x24,
@@ -213,6 +225,9 @@ class ArchiverDownloadService : Service() {
     private fun serviceActionIntent(action: String, gid: Long, requestCode: Int): PendingIntent {
         val intent = Intent(this, ArchiverDownloadService::class.java).apply {
             this.action = action
+            val taskId = Settings.getArchiverDownloadId(gid)
+            data = android.net.Uri.parse("ehviewer-task://archive/$gid/$taskId")
+            putExtra(EXTRA_TASK_ID, taskId)
             putExtra(EXTRA_GID, gid)
         }
         return PendingIntent.getService(this, requestCode, intent, PENDING_INTENT_FLAGS)
@@ -242,6 +257,7 @@ class ArchiverDownloadService : Service() {
 
         const val EXTRA_TITLE = "title"
         const val EXTRA_GID = "gid"
+        private const val EXTRA_TASK_ID = "task_id"
         const val EXTRA_TOKEN = "token"
         const val EXTRA_DOWNLOADED = "downloaded"
         const val EXTRA_TOTAL = "total"

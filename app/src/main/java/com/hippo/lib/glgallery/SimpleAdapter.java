@@ -79,7 +79,7 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
     @Override
     public void onPageWait(int index) {
         GalleryPageView page = findPageByIndex(index);
-        if (page != null) {
+        if (page != null && !page.isLoaded()) {
             page.showInfo();
             page.setImage(null);
             if (mShowIndex) {
@@ -95,7 +95,7 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
     @Override
     public void onPagePercent(int index, float percent) {
         GalleryPageView page = findPageByIndex(index);
-        if (page != null) {
+        if (page != null && !page.isLoaded()) {
             page.showInfo();
             page.setImage(null);
             if (mShowIndex) {
@@ -135,7 +135,7 @@ public class SimpleAdapter extends GalleryView.Adapter implements GalleryProvide
     @Override
     public void onPageFailed(int index, String error) {
         GalleryPageView page = findPageByIndex(index);
-        if (page != null) {
+        if (page != null && !page.isLoaded()) {
             page.showInfo();
             page.setImage(null);
             if (mShowIndex) {

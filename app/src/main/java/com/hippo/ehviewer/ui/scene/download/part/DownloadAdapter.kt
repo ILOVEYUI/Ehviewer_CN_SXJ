@@ -18,11 +18,11 @@ package com.hippo.ehviewer.ui.scene.download.part
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.Context
+import java.io.File
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
-import android.graphics.drawable.BitmapDrawable
-import android.graphics.drawable.ColorDrawable
 import android.net.Uri
 import android.os.Bundle
 import android.util.Log
@@ -51,8 +51,6 @@ import com.hippo.ehviewer.dao.DownloadInfo
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.gallery.A7ZipArchive
-import com.hippo.ehviewer.gallery.A7ZipArchive.A7ZipArchiveEntry
-import com.hippo.ehviewer.gallery.Pipe
 import com.hippo.ehviewer.spider.SpiderDen
 import com.hippo.ehviewer.spider.SpiderInfo
 import com.hippo.ehviewer.ui.scene.TransitionNameFactory
@@ -67,12 +65,8 @@ import com.hippo.lib.yorozuya.ViewUtils
 import com.hippo.ripple.Ripple
 import com.hippo.scene.Announcer
 import com.hippo.unifile.UniFile
-import com.hippo.unifile.UniRandomAccessFile
 import com.hippo.util.NaturalComparator
 import com.hippo.widget.LoadImageView
-import java.util.Collections
-import java.util.Locale
-import kotlin.math.min
 import androidx.core.graphics.drawable.toDrawable
 
 // 拖拽排序相关导入
@@ -89,13 +83,10 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
 
     private var movedItem: View? = null
 
-    private val thumbnailCache: MutableMap<String?, Bitmap?> = HashMap<String?, Bitmap?>()
+    private val thumbnails = LocalThumbnails()
 
     interface DownloadAdapterCallback {
-        val indexPage: Int
-        val pageSize: Int
-        val paginationSize: Int
-        val isCanPagination: Boolean
+        val pageItemCount: Int
         fun positionInList(position: Int): Int
         fun listIndexInPage(position: Int): Int
         val list: MutableList<DownloadInfo>?
@@ -169,6 +160,7 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
     }
 
     override fun onBindViewHolder(holder: DownloadHolder, position: Int) {
+        thumbnails.unbind(holder.thumb)
         val list = mCallback.list ?: return
 
         try {
@@ -187,13 +179,18 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
             }
             // Handle thumbnail loading for imported archives
             if (importedArchive) {
-                holder.thumb.setTag(R.id.thumb, null)
-                // For imported archives, extract first image as thumbnail
-                loadArchiveThumbnail(holder.thumb, Uri.parse(info.archiveUri))
+                val uri = Uri.parse(info.archiveUri)
+                val context = holder.thumb.context.applicationContext
+                holder.thumb.load(R.drawable.v_archive_hh_primary_x48)
+                thumbnails.load(holder.thumb, uri.toString()) { extractCover(context, uri) }
             } else if (localAlbum) {
-                loadLocalAlbumThumbnail(holder.thumb, info)
+                holder.thumb.load(Color.TRANSPARENT.toDrawable())
+                thumbnails.load(holder.thumb, DownloadAlbumImporter.URI_PREFIX + info.gid) {
+                    val dir = SpiderDen.getGalleryDownloadDir(info) ?: return@load null
+                    val cover = dir.findFile(".thumb") ?: SpiderDen.findImageFile(dir, 0)
+                    cover?.let { decodeCover(it) }
+                }
             } else {
-                holder.thumb.setTag(R.id.thumb, null)
                 // Normal thumbnail loading for regular downloads
                 holder.thumb.load(
                     EhCacheKeyFactory.getThumbKey(info.gid), info.thumb,
@@ -215,12 +212,12 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
                 holder.rating.rating = info.rating
             }
 
-            val spiderInfo = mCallback.spiderInfoMap!![info.gid]
-
-            if (spiderInfo != null) {
-                val startPage = spiderInfo.startPage + 1
-                val readText = startPage.toString() + "/" + spiderInfo.pages
-                holder.readProgress.text = readText
+            val spiderInfo = mCallback.spiderInfoMap?.get(info.gid)
+            val archivePages = if (importedArchive) Settings.getArchivePages(info.gid) else 0
+            holder.readProgress.text = when {
+                archivePages > 0 -> (Settings.getArchivePage(info.gid) + 1).toString() + "/" + archivePages
+                spiderInfo != null -> (spiderInfo.startPage + 1).toString() + "/" + spiderInfo.pages
+                else -> ""
             }
 
             val category = holder.category
@@ -251,15 +248,7 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
         }
     }
 
-    override fun getItemCount(): Int {
-        val list = mCallback.list ?: return 0
-        val listSize = list.size
-        if (listSize < mCallback.paginationSize || !mCallback.isCanPagination) {
-            return listSize
-        }
-        val count = listSize - mCallback.pageSize * (mCallback.indexPage - 1)
-        return min(count, mCallback.pageSize)
-    }
+    override fun getItemCount(): Int = mCallback.pageItemCount
 
     private fun isImportedArchive(info: DownloadInfo?): Boolean {
         return info != null && info.archiveUri != null && info.archiveUri.startsWith("content://")
@@ -465,292 +454,45 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
         }
     }
 
-    private fun loadLocalAlbumThumbnail(thumb: LoadImageView, info: DownloadInfo) {
-        val cacheKey = DownloadAlbumImporter.URI_PREFIX + info.gid
-        thumb.setTag(R.id.thumb, cacheKey)
-        val cachedThumbnail = thumbnailCache[cacheKey]
-        if (cachedThumbnail != null && !cachedThumbnail.isRecycled) {
-            val resources = mScene.getResources2()
-            if (resources != null) {
-                thumb.load(BitmapDrawable(resources, cachedThumbnail))
-            } else {
-                thumb.setImageBitmap(cachedThumbnail)
-            }
-            return
-        }
-
-        thumb.load(Color.TRANSPARENT.toDrawable())
-        Thread(Runnable {
-            val thumbnail = decodeLocalAlbumThumb(info)
-            mScene.runOnUiThread(Runnable {
-                if (cacheKey != thumb.getTag(R.id.thumb)) {
-                    return@Runnable
-                }
-                if (thumbnail != null && !thumbnail.isRecycled) {
-                    thumbnailCache[cacheKey] = thumbnail
-                    val resources = mScene.getResources2()
-                    if (resources != null) {
-                        thumb.load(BitmapDrawable(resources, thumbnail))
-                    } else {
-                        thumb.setImageBitmap(thumbnail)
-                    }
-                }
-            })
-        }).start()
+    override fun onViewRecycled(holder: DownloadHolder) {
+        thumbnails.unbind(holder.thumb)
+        holder.thumb.unload()
+        super.onViewRecycled(holder)
     }
 
-    private fun decodeLocalAlbumThumb(info: DownloadInfo): Bitmap? {
-        val dir = SpiderDen.getGalleryDownloadDir(info)
-        if (dir == null || !dir.isDirectory()) {
-            return null
-        }
-        var thumbFile = dir.findFile(".thumb")
-        if (thumbFile == null) {
-            thumbFile = SpiderDen.findImageFile(dir, 0)
-        }
-        if (thumbFile == null) {
-            return null
-        }
-        try {
-            thumbFile.openInputStream().use { boundsStream ->
-                val options = BitmapFactory.Options()
-                options.inJustDecodeBounds = true
-                BitmapFactory.decodeStream(boundsStream, null, options)
-                val thumbnailSize = 150
-                var sampleSize = 1
-                if (options.outHeight > thumbnailSize || options.outWidth > thumbnailSize) {
-                    val halfHeight = options.outHeight / 2
-                    val halfWidth = options.outWidth / 2
-                    while ((halfHeight / sampleSize) >= thumbnailSize && (halfWidth / sampleSize) >= thumbnailSize) {
-                        sampleSize *= 2
-                    }
-                }
-                options.inJustDecodeBounds = false
-                options.inSampleSize = sampleSize
-                options.inPreferredConfig = Bitmap.Config.RGB_565
-                thumbFile.openInputStream().use { decodeStream ->
-                    return BitmapFactory.decodeStream(decodeStream, null, options)
+    fun releaseThumbnails() = thumbnails.close()
+
+    private fun extractCover(context: Context, uri: Uri): Bitmap? {
+        val file = UniFile.fromSingleUri(context, uri) ?: return null
+        file.createRandomAccessFile("r").use { input ->
+            A7ZipArchive.create(input).use { archive ->
+                val order = NaturalComparator()
+                val entry = archive.archiveEntries.minWithOrNull { a, b -> order.compare(a.path, b.path) }
+                    ?: return null
+                if (Thread.currentThread().isInterrupted) return null
+                // A seekable temporary file permits two decode passes with a single extraction.
+                val temp = File.createTempFile("cover-", ".tmp", context.cacheDir)
+                try {
+                    temp.outputStream().buffered().use { entry.extract(it) }
+                    if (Thread.currentThread().isInterrupted) return null
+                    return decodeCover(UniFile.fromFile(temp)!!)
+                } finally {
+                    if (!temp.delete()) Log.w(TAG, "Cannot clean temporary cover")
                 }
             }
-        } catch (e: Exception) {
-            Log.w(TAG, "Failed to decode local album thumbnail for gid=" + info.gid, e)
-            return null
         }
     }
 
-    private fun loadArchiveThumbnail(thumb: LoadImageView, archiveUri: Uri) {
-        val uriString = archiveUri.toString()
-
-        // Check cache first
-        if (thumbnailCache.containsKey(uriString)) {
-            val cachedThumbnail = thumbnailCache.get(uriString)
-            if (cachedThumbnail != null && !cachedThumbnail.isRecycled()) {
-                thumb.setImageBitmap(cachedThumbnail)
-                return
-            } else {
-                // Remove invalid cached entry
-                thumbnailCache.remove(uriString)
-            }
+    private fun decodeCover(file: UniFile): Bitmap? {
+        val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        file.openInputStream().use { BitmapFactory.decodeStream(it, null, options) }
+        if (options.outWidth <= 0 || options.outHeight <= 0) return null
+        while (maxOf(options.outWidth, options.outHeight) / options.inSampleSize.coerceAtLeast(1) > 512) {
+            options.inSampleSize = options.inSampleSize.coerceAtLeast(1) * 2
         }
-
-        // Set default icon immediately as fallback
-        thumb.setImageResource(R.drawable.v_archive_hh_primary_x48)
-
-        // Load thumbnail in background thread
-        Thread(Runnable {
-            try {
-                val thumbnail = extractFirstImageFromArchive(archiveUri)
-                mScene.runOnUiThread {
-                    if (thumbnail != null && !thumbnail.isRecycled) {
-                        // Cache the thumbnail
-                        thumbnailCache[uriString] = thumbnail
-                        thumb.setImageBitmap(thumbnail)
-                    } else {
-                        // If extraction fails, check if we have a previous cached thumbnail
-                        val fallbackThumbnail = thumbnailCache[uriString]
-                        if (fallbackThumbnail != null && !fallbackThumbnail.isRecycled) {
-                            thumb.setImageBitmap(fallbackThumbnail)
-                        }
-                        // Otherwise keep the default archive icon that was already set
-                    }
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to load archive thumbnail for " + uriString, e)
-                // Keep the default icon that was already set - no need to change anything
-            }
-        }).start()
-    }
-
-    private fun extractFirstImageFromArchive(archiveUri: Uri): Bitmap? {
-        val context = mScene.ehContext ?: return null
-
-        var uraf: UniRandomAccessFile? = null
-        var archive: A7ZipArchive? = null
-
-        try {
-            // Verify URI accessibility first and try to restore permission if needed
-            try {
-                context.contentResolver.openInputStream(archiveUri).use { testStream ->
-                    if (testStream == null) {
-                        Log.w(TAG, "Cannot access archive URI: $archiveUri")
-                        return null
-                    }
-                }
-            } catch (e: SecurityException) {
-                Log.w(TAG, "URI permission lost, attempting to restore: $archiveUri", e)
-                // Try to restore the permission
-                try {
-                    context.contentResolver.takePersistableUriPermission(
-                        archiveUri,
-                        Intent.FLAG_GRANT_READ_URI_PERMISSION
-                    )
-                    Log.d(TAG, "Successfully restored URI permission for: $archiveUri")
-                    context.contentResolver.openInputStream(archiveUri).use { retryStream ->
-                        if (retryStream == null) {
-                            Log.w(
-                                TAG,
-                                "Still cannot access URI after permission restore: $archiveUri"
-                            )
-                            return null
-                        }
-                    }
-                } catch (restoreEx: Exception) {
-                    Log.e(TAG, "Failed to restore URI permission for: $archiveUri", restoreEx)
-                    return null
-                }
-            } catch (e: Exception) {
-                Log.w(TAG, "URI not accessible: $archiveUri", e)
-                return null
-            }
-
-            // Open the archive file
-            val file = UniFile.fromUri(context, archiveUri)
-            if (file == null || !file.exists()) {
-                Log.w(TAG, "Archive file not found: $archiveUri")
-                return null
-            }
-
-            uraf = file.createRandomAccessFile("r")
-            if (uraf == null) {
-                Log.w(TAG, "Cannot create random access file for: $archiveUri")
-                return null
-            }
-
-            archive = A7ZipArchive.create(uraf)
-            if (archive == null) {
-                Log.w(TAG, "Cannot create archive reader for: $archiveUri")
-                return null
-            }
-
-            val entries = archive.getArchiveEntries()
-            if (entries.isEmpty()) {
-                Log.w(TAG, "Archive is empty: $archiveUri")
-                return null
-            }
-
-            // Sort entries by name (natural order)
-            Collections.sort<A7ZipArchiveEntry?>(
-                entries,
-                Comparator { o1: A7ZipArchiveEntry?, o2: A7ZipArchiveEntry? ->
-                    val comparator = NaturalComparator()
-                    comparator.compare(o1!!.path, o2!!.path)
-                })
-
-            // Find the first image file
-            for (entry in entries) {
-                val fileName = entry.path.lowercase(Locale.getDefault())
-                if (fileName.endsWith(".jpg") || fileName.endsWith(".jpeg") ||
-                    fileName.endsWith(".png") || fileName.endsWith(".bmp") ||
-                    fileName.endsWith(".gif") || fileName.endsWith(".webp")
-                ) {
-                    try {
-                        // Create a pipe to extract the image
-                        var pipe = Pipe(8 * 1024) // Increased buffer size
-
-                        // Extract in another thread with timeout
-                        val finalPipe = pipe
-                        var extractThread = Thread(Runnable {
-                            try {
-                                entry.extract(finalPipe.outputStream)
-                            } catch (e: Exception) {
-                                Log.w(TAG, "Failed to extract image: $fileName", e)
-                            }
-                        })
-                        extractThread.start()
-
-                        // Decode the image with size limits
-                        val options = BitmapFactory.Options()
-                        options.inJustDecodeBounds = true
-                        BitmapFactory.decodeStream(pipe.inputStream, null, options)
-
-                        // Calculate sample size for thumbnail (smaller target size for better performance)
-                        val thumbnailSize = 150
-                        var sampleSize = 1
-                        if (options.outHeight > thumbnailSize || options.outWidth > thumbnailSize) {
-                            val halfHeight = options.outHeight / 2
-                            val halfWidth = options.outWidth / 2
-                            while ((halfHeight / sampleSize) >= thumbnailSize && (halfWidth / sampleSize) >= thumbnailSize) {
-                                sampleSize *= 2
-                            }
-                        }
-
-                        // Recreate pipe for actual decoding
-                        pipe = Pipe(8 * 1024)
-                        val finalPipe1 = pipe
-                        extractThread = Thread(Runnable {
-                            try {
-                                entry.extract(finalPipe1.outputStream)
-                            } catch (e: Exception) {
-                                Log.w(
-                                    TAG,
-                                    "Failed to extract image on second attempt: $fileName",
-                                    e
-                                )
-                            }
-                        })
-                        extractThread.start()
-
-                        // Decode with sample size
-                        options.inJustDecodeBounds = false
-                        options.inSampleSize = sampleSize
-                        options.inPreferredConfig = Bitmap.Config.RGB_565 // Use less memory
-                        val bitmap = BitmapFactory.decodeStream(pipe.inputStream, null, options)
-
-                        extractThread.join(3000) // Wait max 3 seconds (reduced from 5)
-
-                        if (bitmap != null && !bitmap.isRecycled) {
-                            Log.d(TAG, "Successfully extracted thumbnail from $fileName")
-                            return bitmap
-                        }
-                    } catch (e: Exception) {
-                        Log.w(TAG, "Failed to extract thumbnail from $fileName", e)
-                        // Continue to next image file
-                    }
-                }
-            }
-
-            Log.w(TAG, "No extractable images found in archive: $archiveUri")
-        } catch (e: Exception) {
-            Log.e(TAG, "Failed to process archive for thumbnail: $archiveUri", e)
-        } finally {
-            // Ensure resources are properly closed
-            if (archive != null) {
-                try {
-                    archive.close()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to close archive", e)
-                }
-            }
-            if (uraf != null) {
-                try {
-                    uraf.close()
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to close file", e)
-                }
-            }
-        }
-
-        return null
+        options.inJustDecodeBounds = false
+        options.inPreferredConfig = Bitmap.Config.RGB_565
+        return file.openInputStream().use { BitmapFactory.decodeStream(it, null, options) }
     }
 
     inner class DownloadHolder(itemView: View) : AbstractDraggableItemViewHolder(itemView),
@@ -806,9 +548,8 @@ class DownloadAdapter(scene: DownloadsScene, callback: DownloadAdapterCallback) 
             if (list == null) {
                 return
             }
-            val size = list.size
             val index = recyclerView.getChildAdapterPosition(itemView)
-            if (index !in 0..<size) {
+            if (index !in 0 until itemCount || mCallback.positionInList(index) !in list.indices) {
                 return
             }
 

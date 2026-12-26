@@ -48,6 +48,16 @@ import androidx.core.util.size
  * 下载页 FAB 多选操作及删除/移动对话框。
  */
 class DownloadBatchActions(private val mHost: Host) {
+    private var selectionPage = emptyList<Long>()
+
+    fun beginSelection(page: List<DownloadInfo>) {
+        selectionPage = page.map { it.gid }
+    }
+
+    fun endSelection() {
+        selectionPage = emptyList()
+    }
+
     interface Host {
         val eHContext: Context?
 
@@ -103,7 +113,12 @@ class DownloadBatchActions(private val mHost: Host) {
             val n = stateArray.size
             while (i < n) {
                 if (stateArray.valueAt(i)) {
-                    val info = list[mHost.positionInList(stateArray.keyAt(i))]
+                    val index = stateArray.keyAt(i)
+                    val info = list.getOrNull(mHost.positionInList(index))
+                    if (info == null || info.gid != selectionPage.getOrNull(index)) {
+                        recyclerView.outOfCustomChoiceMode()
+                        return
+                    }
                     if (collectDownloadInfo) {
                         downloadInfoList!!.add(info)
                     }

@@ -263,58 +263,38 @@ public class SimpleDiskCache {
     }
 
     public boolean put(@NonNull String key, @NonNull InputStream is) {
-        String diskKey = hashKeyForDisk(key);
-        CounterLock lock = obtainLock(diskKey);
-        if (null == mDiskLruCache) {
-            releaseLock(diskKey, lock);
+        try {
+            write(key, out -> Util.copy(is, out));
+            return true;
+        } catch (IOException e) {
             return false;
         }
-        lock.writeLock().lock();
-
-        boolean result = false;
-        if (isValid()) {
-            result = putToDisk(diskKey, is);
-        }
-
-        lock.writeLock().unlock();
-        releaseLock(diskKey, lock);
-
-        return result;
     }
 
-    private boolean putToDisk(String key, InputStream is) {
-        DiskLruCache.Editor editor = null;
-        OutputStream os = null;
-        boolean completeEdit = false;
-        try {
-            //noinspection ConstantConditions
-            editor = mDiskLruCache.edit(key);
-            if (editor == null) {
-                // The editor is in progress
-                return false;
-            }
+    public interface Writer {
+        void write(OutputStream out) throws IOException;
+    }
 
-            os = editor.newOutputStream(0);
-            if (os != null) {
-                Util.copy(is, os);
-                completeEdit = true;
-                editor.commit();
-                return true;
-            } else {
-                // Can't get OutputStream
-                completeEdit = true;
-                editor.abort();
-                return false;
-            }
-        } catch (IOException e) {
-            Util.closeQuietly(os);
+    /** Commit only after the caller and the output stream have both completed. */
+    public void write(@NonNull String key, @NonNull Writer writer) throws IOException {
+        String diskKey = hashKeyForDisk(key);
+        CounterLock lock = obtainLock(diskKey);
+        lock.writeLock().lock();
+        try {
+            if (!isValid() || mDiskLruCache == null) throw new IOException("Cache unavailable");
+            DiskLruCache.Editor editor = mDiskLruCache.edit(diskKey);
+            if (editor == null) throw new IOException("Cache entry busy");
             try {
-                if (!completeEdit && editor != null) {
-                    editor.abort();
+                try (OutputStream out = editor.newOutputStream(0)) {
+                    writer.write(out);
                 }
-            } catch (IOException ignored) {
+                editor.commit();
+            } finally {
+                editor.abortUnlessCommitted();
             }
-            return false;
+        } finally {
+            lock.writeLock().unlock();
+            releaseLock(diskKey, lock);
         }
     }
 
@@ -469,9 +449,11 @@ public class SimpleDiskCache {
                 try {
                     mCurrentEditor.commit();
                 } catch (IOException e) {
-                    // Empty
+                    Log.w(TAG, "Cannot commit cache entry", e);
+                } finally {
+                    mCurrentEditor.abortUnlessCommitted();
+                    mCurrentEditor = null;
                 }
-                mCurrentEditor = null;
             }
         }
     }

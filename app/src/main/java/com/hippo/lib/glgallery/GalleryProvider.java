@@ -131,8 +131,14 @@ public abstract class GalleryProvider {
 
     public void notifyPageSucceed(int index, Image image) {
         ImageWrapper imageWrapper = new ImageWrapper(image);
-        mImageCache.add(index, imageWrapper);
-        notifyPageSucceed(index, imageWrapper);
+        // A large page can be evicted synchronously on insertion.
+        if (!imageWrapper.obtain()) return;
+        try {
+            mImageCache.add(index, imageWrapper);
+            notifyPageSucceed(index, imageWrapper);
+        } finally {
+            imageWrapper.release();
+        }
     }
 
     public void notifyPageSucceed(int index, ImageWrapper image) {
@@ -159,6 +165,10 @@ public abstract class GalleryProvider {
             return;
         }
 
+        if (image != null && !image.obtain()) {
+            onRequest(index);
+            return;
+        }
         synchronized (mPendingProgress) {
             if (type == NotifyTask.TYPE_PERCENT) {
                 NotifyTask pending = mPendingProgress.get(index);
@@ -259,7 +269,11 @@ public abstract class GalleryProvider {
                     mListener.onPagePercent(mIndex, percent);
                     break;
                 case TYPE_SUCCEED:
-                    mListener.onPageSucceed(mIndex, mImage);
+                    try {
+                        mListener.onPageSucceed(mIndex, mImage);
+                    } finally {
+                        mImage.release();
+                    }
                     break;
                 case TYPE_FAILED:
                     mListener.onPageFailed(mIndex, mError);

@@ -21,11 +21,11 @@
         path="" />
     <files-path
         name="files"
-        path="EhViewer/files" />
+        path="EhViewerPlus/files" />
 
     <cache-path
         name="cache"
-        path="EhViewer/cache" />
+        path="EhViewerPlus/cache" />
 
     <cache-path
         name="shared_pages"
@@ -33,11 +33,11 @@
 
     <external-path
         name="temp"
-        path="EhViewer/temp" />
+        path="EhViewerPlus/temp" />
 
     <external-files-path
         name="external_file_path"
-        path="EhViewer/temp/files" />
+        path="EhViewerPlus/temp/files" />
 
     <external-files-path
         name="app_external_files"
@@ -45,5 +45,5 @@
 
     <external-cache-path
         name="external_cache_path"
-        path="EhViewer/temp/cache" />
+        path="EhViewerPlus/temp/cache" />
 </path>

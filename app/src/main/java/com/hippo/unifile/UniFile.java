@@ -392,6 +392,11 @@ public abstract class UniFile {
     @Nullable
     public abstract UniFile findFile(String displayName);
 
+    /** False also covers unavailable providers. Never infer a missing path from failed I/O. */
+    public boolean confirmsMissingChild(String name) {
+        return isFileUri(getUri()) && isDirectory() && canRead() && findFile(name) == null;
+    }
+
     /**
      * Renames this file to {@code displayName}.
      * <p>

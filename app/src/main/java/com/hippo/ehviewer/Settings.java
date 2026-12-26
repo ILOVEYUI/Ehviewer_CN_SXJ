@@ -36,14 +36,13 @@ import com.hippo.ehviewer.client.EhUtils;
 import com.hippo.ehviewer.client.data.FavListUrlBuilder;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.ui.CommonOperations;
+import com.hippo.ehviewer.download.ArchiveAccess;
 import com.hippo.ehviewer.ui.scene.gallery.list.GalleryListScene;
 import com.hippo.lib.glgallery.GalleryView;
 import com.hippo.ehviewer.util.ReadingRefreshRate;
 import com.hippo.unifile.UniFile;
 import com.hippo.util.ExceptionUtils;
 import com.hippo.lib.yorozuya.AssertUtils;
-import com.hippo.lib.yorozuya.FileUtils;
-import com.hippo.lib.yorozuya.MathUtils;
 import com.hippo.lib.yorozuya.NumberUtils;
 
 import java.io.File;
@@ -108,36 +107,22 @@ public class Settings {
         return GalleryInfo.galleryInfoFromJson(JSONObject.parseObject(s));
     }
 
-    public static void putArchiverDownload(long taskId,GalleryInfo info){
-        sArchiverPre.edit().putString(String.valueOf(taskId),info.toJson().toJSONString()).apply();
+    public static synchronized void saveArchiverTask(long taskId, GalleryInfo info, String url, @Nullable String label) {
+        sArchiverPre.edit()
+                .putLong(info.gid + "DId", taskId)
+                .putString(String.valueOf(taskId), info.toJson().toJSONString())
+                .putString(taskId + "Url", url)
+                .putBoolean(taskId + "Paused", false)
+                .putString(taskId + "Label", label == null ? "" : label)
+                .apply();
     }
 
-    public static boolean deleteArchiverDownload(long taskId){
-        return sArchiverPre.edit().remove(String.valueOf(taskId)).commit();
-    }
-
-    public static long getArchiverDownloadId(long gid){
-        return sArchiverPre.getLong(gid+"DId",-1L);
-    }
-
-    public static void putArchiverDownloadId(long gid,long taskId){
-        sArchiverPre.edit().putLong(gid+"DId",taskId).apply();
-    }
-
-    public static boolean deleteArchiverDownloadId(long gid){
-        return sArchiverPre.edit().remove(gid+"DId").commit();
+    public static long getArchiverDownloadId(long gid) {
+        return sArchiverPre.getLong(gid + "DId", -1L);
     }
 
     public static String getArchiverDownloadUrl(long taskId) {
         return sArchiverPre.getString(taskId + "Url", "");
-    }
-
-    public static void putArchiverDownloadUrl(long taskId, String url) {
-        sArchiverPre.edit().putString(taskId + "Url", url).apply();
-    }
-
-    public static boolean deleteArchiverDownloadUrl(long taskId) {
-        return sArchiverPre.edit().remove(taskId + "Url").commit();
     }
 
     public static boolean getArchiverDownloadPaused(long taskId) {
@@ -148,77 +133,44 @@ public class Settings {
         sArchiverPre.edit().putBoolean(taskId + "Paused", paused).apply();
     }
 
-    public static boolean deleteArchiverDownloadPaused(long taskId) {
-        return sArchiverPre.edit().remove(taskId + "Paused").commit();
-    }
-
     public static long getArchiverDownloadTotal(long taskId) {
         return sArchiverPre.getLong(taskId + "Total", -1L);
     }
 
-    public static void putArchiverDownloadTotal(long taskId, long total) {
-        sArchiverPre.edit().putLong(taskId + "Total", total).apply();
+    public static void putArchiverResponse(long taskId, long total, @Nullable String validator) {
+        sArchiverPre.edit().putLong(taskId + "Total", total)
+                .putString(taskId + "Validator", validator).apply();
     }
 
-    public static boolean deleteArchiverDownloadTotal(long taskId) {
-        return sArchiverPre.edit().remove(taskId + "Total").commit();
+    @Nullable
+    public static String getArchiverValidator(long taskId) {
+        return sArchiverPre.getString(taskId + "Validator", null);
     }
 
-    /**
-     * 读取档案任务目标下载分组。
-     * 键不存在时返回 {@code null}（旧任务）；空串表示默认组；非空为分组名。
-     */
     @Nullable
     public static String getArchiverDownloadLabel(long taskId) {
-        String key = taskId + "Label";
-        if (!sArchiverPre.contains(key)) {
-            return null;
-        }
-        return sArchiverPre.getString(key, "");
+        return sArchiverPre.getString(taskId + "Label", null);
     }
 
-    /**
-     * 写入档案任务目标下载分组。{@code null} 与空串均表示默认组。
-     */
-    public static void putArchiverDownloadLabel(long taskId, @Nullable String label) {
-        sArchiverPre.edit().putString(taskId + "Label", label == null ? "" : label).apply();
+    public static synchronized void clearArchiverTask(long gid, long taskId) {
+        SharedPreferences.Editor edit = sArchiverPre.edit();
+        if (getArchiverDownloadId(gid) == taskId) edit.remove(gid + "DId");
+        edit.remove(String.valueOf(taskId)).remove(taskId + "Url").remove(taskId + "Paused")
+                .remove(taskId + "Total").remove(taskId + "Label").remove(taskId + "Validator").apply();
     }
 
-    public static boolean deleteArchiverDownloadLabel(long taskId) {
-        return sArchiverPre.edit().remove(taskId + "Label").commit();
-    }
-
-    /** 是否存在尚未导入完成的归档下载任务。 */
-    public static boolean hasPendingArchiverDownloads() {
-        if (sArchiverPre == null) {
-            return false;
-        }
-        for (String key : sArchiverPre.getAll().keySet()) {
-            if (key.endsWith("DId")) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** 所有进行中的归档 taskId（来自 gid+DId 键）。 */
-    @NonNull
-    public static long[] getPendingArchiverDownloadIds() {
-        if (sArchiverPre == null) {
-            return new long[0];
-        }
-        java.util.ArrayList<Long> ids = new java.util.ArrayList<>();
+    public static Map<Long, Long> pendingArchiverTasks() {
+        Map<Long, Long> tasks = new java.util.HashMap<>();
         for (Map.Entry<String, ?> entry : sArchiverPre.getAll().entrySet()) {
             String key = entry.getKey();
-            if (key.endsWith("DId") && entry.getValue() instanceof Long) {
-                ids.add((Long) entry.getValue());
+            if (!key.endsWith("DId") || !(entry.getValue() instanceof Long)) continue;
+            try {
+                tasks.put(Long.parseLong(key.substring(0, key.length() - 3)), (Long) entry.getValue());
+            } catch (NumberFormatException e) {
+                Log.w(TAG, "Invalid archive task key");
             }
         }
-        long[] result = new long[ids.size()];
-        for (int i = 0; i < ids.size(); i++) {
-            result[i] = ids.get(i);
-        }
-        return result;
+        return tasks;
     }
 
     public static boolean getBoolean(String key, boolean defValue) {
@@ -232,6 +184,24 @@ public class Settings {
 
     public static void putBoolean(String key, boolean value) {
         sSettingsPre.edit().putBoolean(key, value).apply();
+    }
+
+    public static void recordArchivePage(long gid, int page, int total) {
+        if (gid <= 0 || total <= 0 || page < 0 || page >= total) return;
+        sSettingsPre.edit().putInt("archive_page_" + gid, page)
+                .putInt("archive_pages_" + gid, total).apply();
+    }
+
+    public static int getArchivePage(long gid) {
+        return gid <= 0 ? 0 : getInt("archive_page_" + gid, 0);
+    }
+
+    public static int getArchivePages(long gid) {
+        return gid <= 0 ? 0 : getInt("archive_pages_" + gid, 0);
+    }
+
+    public static void clearArchivePage(long gid) {
+        sSettingsPre.edit().remove("archive_page_" + gid).remove("archive_pages_" + gid).apply();
     }
 
     public static int getInt(String key, int defValue) {
@@ -897,12 +867,17 @@ public class Settings {
     }
 
     public static void putDownloadLocation(@NonNull UniFile location) {
+        UniFile previous = readSavedDownloadLocation();
         Uri uri = location.getUri();
         putString(KEY_DOWNLOAD_SAVE_SCHEME, uri.getScheme());
         putString(KEY_DOWNLOAD_SAVE_AUTHORITY, uri.getEncodedAuthority());
         putString(KEY_DOWNLOAD_SAVE_PATH, uri.getEncodedPath());
         putString(KEY_DOWNLOAD_SAVE_QUERY, uri.getEncodedQuery());
         putString(KEY_DOWNLOAD_SAVE_FRAGMENT, uri.getEncodedFragment());
+        if (previous != null && UniFile.isTreeUri(previous.getUri()) && !uri.equals(previous.getUri())) {
+            ArchiveAccess.releaseUnused(sContext, java.util.Collections.singletonList(previous.getUri().toString()),
+                    EhApplication.getDownloadManager(sContext).getAllDownloadInfoList());
+        }
 
         if (getMediaScan()) {
             CommonOperations.removeNoMediaFile(location);
@@ -1180,93 +1155,6 @@ public class Settings {
 
     public static void putDefaultFavSlot(int value) {
         putInt(KEY_DEFAULT_FAV_SLOT, value);
-    }
-
-    /********************
-     ****** Analytics
-     ********************/
-    private static final String KEY_ASK_ANALYTICS = "ask_analytics";
-    private static final boolean DEFAULT_ASK_ANALYTICS = true;
-
-    public static boolean getAskAnalytics() {
-        return getBoolean(KEY_ASK_ANALYTICS, DEFAULT_ASK_ANALYTICS);
-    }
-
-    public static void putAskAnalytics(boolean value) {
-        putBoolean(KEY_ASK_ANALYTICS, value);
-    }
-
-    public static final String KEY_ENABLE_ANALYTICS = "enable_analytics";
-    private static final boolean DEFAULT_ENABLE_ANALYTICS = false;
-
-    public static boolean getEnableAnalytics() {
-        return getBoolean(KEY_ENABLE_ANALYTICS, DEFAULT_ENABLE_ANALYTICS);
-    }
-
-    public static void putEnableAnalytics(boolean value) {
-        putBoolean(KEY_ENABLE_ANALYTICS, value);
-    }
-
-    private static final String KEY_USER_ID = "user_id";
-    private static final String FILENAME_USER_ID = ".user_id";
-    private static final int LENGTH_USER_ID = 32;
-
-    public static String getUserID() {
-        boolean writeXml = false;
-        boolean writeFile = false;
-        String userID = getString(KEY_USER_ID, null);
-        File file = AppConfig.getFileInExternalAppDir(FILENAME_USER_ID);
-        if (null == userID || !isValidUserID(userID)) {
-            writeXml = true;
-            // Get use ID from out sd card file
-            userID = FileUtils.read(file);
-            if (null == userID || !isValidUserID(userID)) {
-                writeFile = true;
-                userID = generateUserID();
-            }
-        } else {
-            writeFile = true;
-        }
-
-        if (writeXml) {
-            putString(KEY_USER_ID, userID);
-        }
-        if (writeFile) {
-            FileUtils.write(file, userID);
-        }
-
-        return userID;
-    }
-
-    @NonNull
-    private static String generateUserID() {
-        int length = LENGTH_USER_ID;
-        StringBuilder sb = new StringBuilder(length);
-
-        for (int i = 0; i < length; i++) {
-            if (MathUtils.random(0, ('9' - '0' + 1) + ('z' - 'a' + 1)) <= '9' - '0') {
-                sb.append((char) MathUtils.random('0', '9' + 1));
-            } else {
-                sb.append((char) MathUtils.random('a', 'z' + 1));
-            }
-        }
-
-        return sb.toString();
-    }
-
-    private static boolean isValidUserID(@Nullable String userID) {
-        if (null == userID || LENGTH_USER_ID != userID.length()) {
-            return false;
-        }
-
-        for (int i = 0; i < LENGTH_USER_ID; i++) {
-            char ch = userID.charAt(i);
-            if (!(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'z')) {
-                return false;
-            }
-        }
-
-        return true;
     }
 
     /********************

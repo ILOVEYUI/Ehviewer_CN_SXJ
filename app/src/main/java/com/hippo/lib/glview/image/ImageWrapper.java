@@ -262,22 +262,18 @@ public class ImageWrapper {
      * @return false for the image is recycled and obtain failed
      */
     public synchronized boolean obtain() {
-        if (mImage.isRecycled()) {
-            return false;
-        } else {
-            ++mReferences;
-            return true;
-        }
+        if (!mImage.obtain()) return false;
+        ++mReferences;
+        return true;
     }
 
     /**
      * Release the image
      */
     public synchronized void release() {
+        if (mReferences == 0) return;
         --mReferences;
-        if (mReferences <= 0 && !mImage.isRecycled()) {
-            mImage.recycle();
-        }
+        mImage.release();
     }
 
     public boolean isImageRecycled() {

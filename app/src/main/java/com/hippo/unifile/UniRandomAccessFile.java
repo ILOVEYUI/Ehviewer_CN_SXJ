@@ -25,7 +25,7 @@ import java.io.IOException;
 /**
  * The UniRandomAccessFile is designed to emulate RandomAccessFile interface for UniFile
  */
-public interface UniRandomAccessFile {
+public interface UniRandomAccessFile extends java.io.Closeable {
 
     /**
      * Closes this UniRandomAccessFile and releases any resources associated with it.

@@ -178,7 +178,6 @@ public class EhApplication extends RecordingApplication {
         StatusCodeException.initialize(this);
         Settings.initialize(this);
         AppConfig.initialize(this);
-        ArchiverDownloader.resumePending(this);
         ReadableTime.initialize(this);
         Html.initialize(this);
         SpiderDen.initialize(this);
@@ -196,9 +195,6 @@ public class EhApplication extends RecordingApplication {
             EhDB.mergeOldDB(this);
         }
 
-        if (Settings.getEnableAnalytics()) {
-            Analytics.start(this);
-        }
 
         // Do io tasks in new thread
         new AsyncTask<Void, Void, Void>() {
@@ -250,6 +246,7 @@ public class EhApplication extends RecordingApplication {
         }
 
         initialized = true;
+        ArchiverDownloader.resumePending(this);
     }
 
     private void clearTempDir() {

@@ -324,7 +324,7 @@ public class ArchiverDownloadDialog implements
      */
     private void startArchiverDownload(ArchiverDownloader downloader, String downloadUrl,
             String fileName, String label) {
-        downloader.start(context, galleryDetail, downloadUrl, fileName, label);
+        if (downloader.start(context, galleryDetail, downloadUrl, fileName, label) < 0) return;
         detailScene.bindArchiverProgress(galleryDetail);
         MainActivity activity = detailScene.getActivity2();
         if (activity != null) {

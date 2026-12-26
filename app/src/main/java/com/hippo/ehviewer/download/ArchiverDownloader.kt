@@ -11,27 +11,23 @@ import com.hippo.ehviewer.EhApplication
 import com.hippo.ehviewer.R
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.data.GalleryInfo
+import com.hippo.ehviewer.dao.DownloadInfo
+import com.hippo.util.IoThreadPoolExecutor
 import okhttp3.Call
-import okhttp3.Callback
 import okhttp3.Request
-import okhttp3.Response
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
-import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.atomic.AtomicLong
 
-/**
- * 应用内 OkHttp 归档 zip 下载器。
- */
-class ArchiverDownloader private constructor(appContext: Context) {
-
-    private val appContext = appContext.applicationContext
-    private val mainHandler = Handler(Looper.getMainLooper())
-    private val taskIdGenerator = AtomicLong(System.currentTimeMillis())
+class ArchiverDownloader internal constructor(
+    private val appContext: Context,
+    private val client: Call.Factory = EhApplication.getOkHttpClient(appContext)
+) {
+    private val main = Handler(Looper.getMainLooper())
     private val listeners = CopyOnWriteArraySet<Listener>()
-    private val activeTasks = ConcurrentHashMap<Long, ActiveTask>()
+    private val active = mutableMapOf<Long, Task>()
 
     interface Listener {
         fun onProgress(gid: Long, downloaded: Long, total: Long, speed: Long, paused: Boolean)
@@ -41,511 +37,302 @@ class ArchiverDownloader private constructor(appContext: Context) {
     }
 
     class Progress(
-        @JvmField val gid: Long,
-        @JvmField val taskId: Long,
-        @JvmField val downloaded: Long,
-        @JvmField val total: Long,
-        @JvmField val speed: Long,
-        @JvmField val paused: Boolean
+        @JvmField val gid: Long, @JvmField val taskId: Long,
+        @JvmField val downloaded: Long, @JvmField val total: Long,
+        @JvmField val speed: Long, @JvmField val paused: Boolean,
+        @JvmField val importing: Boolean
     )
 
-    private class ActiveTask(
-        val taskId: Long,
-        val gid: Long,
-        val url: String,
-        val fileName: String,
-        val zipFile: File,
-        val galleryInfo: GalleryInfo
-    ) {
-        @Volatile
-        var call: Call? = null
-
-        @Volatile
-        var downloaded: Long = 0
-
-        @Volatile
-        var total: Long = 0
-
-        @Volatile
-        var speed: Long = 0
-
-        @Volatile
-        var paused: Boolean = false
-
-        var lastNotifyAt: Long = 0
-        var lastSpeedAt: Long = 0
-        var bytesSinceSpeed: Long = 0
+    private class Task(val id: Long, val info: GalleryInfo, val url: String, dir: File, name: String) {
+        val gid = info.gid
+        val part = File(dir, "$gid-$id.part")
+        val zip = File(dir, "$name-$id.zip")
+        @Volatile var call: Call? = null
+        @Volatile var attempt = 0
+        @Volatile var downloaded = part.length()
+        @Volatile var total = Settings.getArchiverDownloadTotal(id)
+        @Volatile var paused = Settings.getArchiverDownloadPaused(id)
+        @Volatile var importing = zip.isFile && !paused
+        @Volatile var speed = 0L
+        var lastTime = 0L
+        var lastBytes = 0L
     }
 
-    private class PauseSignal : IOException("Paused")
+    fun addListener(listener: Listener) { listeners.add(listener) }
+    fun removeListener(listener: Listener) { listeners.remove(listener) }
 
-    fun addListener(listener: Listener) {
-        listeners.add(listener)
+    @Synchronized fun getProgress(gid: Long): Progress? = active[gid]?.let {
+        Progress(gid, it.id, it.downloaded, it.total, it.speed, it.paused, it.importing)
     }
 
-    fun removeListener(listener: Listener) {
-        listeners.remove(listener)
-    }
+    @Synchronized fun hasRunningTasks() = active.values.any { !it.paused }
 
-    fun getProgress(gid: Long): Progress? {
-        val task = activeTasks[gid] ?: return null
-        return Progress(task.gid, task.taskId, task.downloaded, task.total, task.speed, task.paused)
-    }
-
-    /**
-     * 开始档案下载，并将目标下载分组写入任务元数据。
-     *
-     * @param label 下载分组；`null` 表示默认组
-     */
+    @Synchronized
     @JvmOverloads
-    fun start(
-        context: Context,
-        info: GalleryInfo,
-        url: String,
-        fileName: String,
-        label: String? = null
-    ): Long {
-        cancel(info.gid)
-        val taskId = taskIdGenerator.incrementAndGet()
-        Settings.putArchiverDownloadId(info.gid, taskId)
-        Settings.putArchiverDownload(taskId, info)
-        Settings.putArchiverDownloadUrl(taskId, url)
-        Settings.putArchiverDownloadPaused(taskId, false)
-        Settings.putArchiverDownloadLabel(taskId, label)
-        startInternal(info, url, fileName, taskId, false)
-        return taskId
-    }
-
-    fun pause(gid: Long) {
-        val task = activeTasks[gid] ?: return
-        if (task.paused) {
-            return
-        }
-        task.paused = true
-        task.speed = 0
-        Settings.putArchiverDownloadPaused(task.taskId, true)
-        task.call?.cancel()
-        publishProgress(task, true)
-    }
-
-    fun resume(gid: Long) {
-        val task = activeTasks[gid] ?: return
-        if (!task.paused) {
-            return
-        }
-        startInternal(task.galleryInfo, task.url, task.fileName, task.taskId, true)
-    }
-
-    /**
-     * 取消指定画廊的档案下载：中断请求、删除部分 zip、清理 Settings，并通知监听方。
-     * 若任务仅存在于 Settings（不在 activeTasks），同样清理磁盘与元数据。
-     */
-    fun cancel(gid: Long) {
-        val task = activeTasks.remove(gid)
-        if (task != null) {
-            task.paused = false
-            task.call?.cancel()
-            deleteZipFile(task.zipFile)
-            clearTaskSettings(gid, task.taskId)
-            notifyCancel(gid, task.taskId)
-            ArchiverDownloadService.stop(appContext)
-            return
-        }
-        val taskId = Settings.getArchiverDownloadId(gid)
-        if (taskId == -1L) {
-            return
-        }
-        val info = Settings.getArchiverDownload(taskId)
-        if (info != null) {
-            val fileName = ArchiverDownloadCompleter.createFileName(info.title, info.gid)
-            if (fileName.isNotEmpty()) {
-                deleteZipFile(resolveZipFile(fileName))
-            }
-        }
-        clearTaskSettings(gid, taskId)
-        notifyCancel(gid, taskId)
-        ArchiverDownloadService.stop(appContext)
-    }
-
-    private fun startInternal(
-        info: GalleryInfo,
-        url: String,
-        fileName: String,
-        taskId: Long,
-        resumeFromFile: Boolean
-    ) {
-        val zipFile = resolveZipFile(fileName)
-        if (zipFile == null) {
-            clearTaskSettings(info.gid, taskId)
-            notifyFailure(info.gid, taskId, IOException("Cannot resolve archiver directory"))
-            return
-        }
-        if (!resumeFromFile && zipFile.exists()) {
-            zipFile.delete()
-        }
-        val offset = if (resumeFromFile && zipFile.exists()) zipFile.length() else 0L
-        val task = activeTasks[info.gid]?.takeIf { it.taskId == taskId }
-            ?: ActiveTask(taskId, info.gid, url, fileName, zipFile, info).also {
-                activeTasks[info.gid] = it
-            }
-        task.paused = false
-        task.downloaded = offset
-        task.speed = 0
-        task.bytesSinceSpeed = 0
-        task.lastSpeedAt = SystemClock.elapsedRealtime()
-        task.lastNotifyAt = 0
-        Settings.putArchiverDownloadPaused(taskId, false)
-        val savedTotal = Settings.getArchiverDownloadTotal(taskId)
-        if (savedTotal > 0) {
-            task.total = savedTotal
-        }
-        ArchiverDownloadService.start(appContext, info.title, info.gid, info.token)
-        val client = EhApplication.getOkHttpClient(appContext)
-        val requestBuilder = Request.Builder().url(url)
-        if (offset > 0) {
-            requestBuilder.header("Range", "bytes=$offset-")
-        }
-        val call = client.newCall(requestBuilder.build())
-        task.call = call
-        call.enqueue(object : Callback {
-            override fun onFailure(call: Call, e: IOException) {
-                if (task.call !== call) {
-                    return
-                }
-                if (task.paused) {
-                    publishProgress(task, true)
-                    return
-                }
-                if (activeTasks[info.gid]?.taskId != taskId) {
-                    return
-                }
-                activeTasks.remove(info.gid)
-                if (call.isCanceled) {
-                    notifyCancel(info.gid, taskId)
-                    ArchiverDownloadService.stop(appContext)
-                    return
-                }
-                deleteZipFile(zipFile)
-                clearTaskSettings(info.gid, taskId)
-                notifyFailure(info.gid, taskId, e)
-                ArchiverDownloadService.stop(appContext)
-            }
-
-            override fun onResponse(call: Call, response: Response) {
-                if (task.call !== call) {
-                    response.close()
-                    return
-                }
-                val code = response.code()
-                if (code == 416) {
-                    response.close()
-                    handleRangeNotSatisfiable(task, zipFile, info, taskId)
-                    return
-                }
-                if (!response.isSuccessful) {
-                    if (task.paused) {
-                        response.close()
-                        publishProgress(task, true)
-                        return
-                    }
-                    activeTasks.remove(info.gid)
-                    deleteZipFile(zipFile)
-                    clearTaskSettings(info.gid, taskId)
-                    notifyFailure(info.gid, taskId, IOException("HTTP $code"))
-                    response.close()
-                    ArchiverDownloadService.stop(appContext)
-                    return
-                }
-                val body = response.body()
-                if (body == null) {
-                    activeTasks.remove(info.gid)
-                    deleteZipFile(zipFile)
-                    clearTaskSettings(info.gid, taskId)
-                    notifyFailure(info.gid, taskId, IOException("Empty response body"))
-                    response.close()
-                    ArchiverDownloadService.stop(appContext)
-                    return
-                }
-                var writeOffset = offset
-                var append = offset > 0
-                if (code == 200 && offset > 0) {
-                    toastOnMain(R.string.archiver_download_restart_no_range)
-                    deleteZipFile(zipFile)
-                    writeOffset = 0L
-                    append = false
-                    task.downloaded = 0
-                }
-                body.use {
-                    val total = resolveTotal(response, writeOffset, it.contentLength())
-                    if (total > 0) {
-                        task.total = total
-                        Settings.putArchiverDownloadTotal(taskId, total)
-                    }
-                    try {
-                        it.byteStream().use { inputStream ->
-                            FileOutputStream(zipFile, append).use { outputStream ->
-                                val buffer = ByteArray(BUFFER_SIZE)
-                                var downloaded = writeOffset
-                                while (true) {
-                                    if (task.paused || call.isCanceled) {
-                                        if (task.paused || task.call !== call) {
-                                            throw PauseSignal()
-                                        }
-                                        throw IOException("Canceled")
-                                    }
-                                    val read = inputStream.read(buffer)
-                                    if (read == -1) {
-                                        break
-                                    }
-                                    outputStream.write(buffer, 0, read)
-                                    downloaded += read
-                                    task.downloaded = downloaded
-                                    task.bytesSinceSpeed += read
-                                    publishProgress(task, false)
-                                }
-                                outputStream.flush()
-                            }
-                        }
-                        if (task.call !== call) {
-                            return
-                        }
-                        if (task.paused) {
-                            publishProgress(task, true)
-                            return
-                        }
-                        activeTasks.remove(info.gid)
-                        notifySuccess(info.gid, taskId, zipFile)
-                        ArchiverDownloadCompleter.getInstance(appContext)
-                            ?.importDownloadedZip(zipFile, info, taskId)
-                        ArchiverDownloadService.stop(appContext)
-                    } catch (e: PauseSignal) {
-                        if (task.call === call) {
-                            publishProgress(task, true)
-                        }
-                    } catch (e: Exception) {
-                        if (task.call !== call) {
-                            return
-                        }
-                        if (task.paused) {
-                            publishProgress(task, true)
-                            return
-                        }
-                        if (activeTasks[info.gid]?.taskId != taskId) {
-                            return
-                        }
-                        activeTasks.remove(info.gid)
-                        deleteZipFile(zipFile)
-                        clearTaskSettings(info.gid, taskId)
-                        if (call.isCanceled) {
-                            notifyCancel(info.gid, taskId)
-                        } else {
-                            notifyFailure(info.gid, taskId, e)
-                        }
-                        ArchiverDownloadService.stop(appContext)
-                    }
-                }
-            }
-        })
-        if (resumeFromFile) {
-            Log.i(TAG, "Resumed archiver download, taskId=$taskId, gid=${info.gid}, offset=$offset")
-        }
-    }
-
-    private fun handleRangeNotSatisfiable(
-        task: ActiveTask,
-        zipFile: File,
-        info: GalleryInfo,
-        taskId: Long
-    ) {
-        val total = if (task.total > 0) task.total else Settings.getArchiverDownloadTotal(taskId)
-        if (zipFile.exists() && total > 0 && zipFile.length() >= total) {
-            activeTasks.remove(info.gid)
-            notifySuccess(info.gid, taskId, zipFile)
-            ArchiverDownloadCompleter.getInstance(appContext)
-                ?.importDownloadedZip(zipFile, info, taskId)
-            ArchiverDownloadService.stop(appContext)
-            return
-        }
-        if (task.paused) {
-            publishProgress(task, true)
-            return
-        }
-        activeTasks.remove(info.gid)
-        deleteZipFile(zipFile)
-        clearTaskSettings(info.gid, taskId)
-        notifyFailure(info.gid, taskId, IOException("HTTP 416"))
-        ArchiverDownloadService.stop(appContext)
-    }
-
-    private fun publishProgress(task: ActiveTask, force: Boolean) {
-        val now = SystemClock.elapsedRealtime()
-        if (!force && now - task.lastNotifyAt < NOTIFY_INTERVAL_MS) {
-            return
-        }
-        val elapsed = now - task.lastSpeedAt
-        if (elapsed > 0) {
-            task.speed = if (task.paused) 0L else task.bytesSinceSpeed * 1000L / elapsed
-        }
-        task.bytesSinceSpeed = 0
-        task.lastSpeedAt = now
-        task.lastNotifyAt = now
-        val remaining = remainingMillis(task)
-        notifyProgress(task.gid, task.downloaded, task.total, task.speed, task.paused)
-        ArchiverDownloadService.updateProgress(
-            appContext,
-            task.galleryInfo.title,
-            task.gid,
-            task.galleryInfo.token,
-            task.downloaded,
-            task.total,
-            task.speed,
-            remaining,
-            task.paused
-        )
-    }
-
-    private fun remainingMillis(task: ActiveTask): Long {
-        if (task.paused || task.total <= 0 || task.speed <= 0) {
+    fun start(context: Context, info: GalleryInfo, url: String, fileName: String, label: String? = null): Long {
+        // A completed ZIP is no longer cancellable while its pages are being committed.
+        active[info.gid]?.takeIf { it.importing }?.let { return it.id }
+        val manager = EhApplication.getDownloadManager(appContext)
+        val current = manager.getDownloadInfo(info.gid)
+        if (current != null && (current.state == DownloadInfo.STATE_DOWNLOAD ||
+                current.state == DownloadInfo.STATE_WAIT || current.archiveUri != null)) {
+            Toast.makeText(context, R.string.archive_in_use, Toast.LENGTH_LONG).show()
             return -1L
         }
-        val left = task.total - task.downloaded
-        return if (left <= 0) 0L else left * 1000L / task.speed
+        val dir = archiveDir() ?: run {
+            Toast.makeText(context, R.string.download_state_failed, Toast.LENGTH_LONG).show()
+            return -1L
+        }
+        cancel(info.gid)
+        val id = nextId.incrementAndGet()
+        Settings.saveArchiverTask(id, info, url, label)
+        val task = Task(id, info, url, dir, fileName)
+        active[info.gid] = task
+        launch(task)
+        return id
     }
 
-    private fun resolveZipFile(fileName: String): File? {
-        val dir = AppConfig.getExternalArchiverDir() ?: AppConfig.getArchiverDir() ?: return null
-        return File(dir, "$fileName.zip")
+    @Synchronized fun pause(gid: Long) {
+        val task = active[gid] ?: return
+        if (task.paused || task.importing) return
+        task.paused = true
+        task.attempt++
+        task.speed = 0
+        task.call?.cancel()
+        Settings.putArchiverDownloadPaused(task.id, true)
+        publish(task)
     }
 
-    private fun clearTaskSettings(gid: Long, taskId: Long) {
-        Settings.deleteArchiverDownloadId(gid)
-        Settings.deleteArchiverDownload(taskId)
-        Settings.deleteArchiverDownloadUrl(taskId)
-        Settings.deleteArchiverDownloadPaused(taskId)
-        Settings.deleteArchiverDownloadTotal(taskId)
-        Settings.deleteArchiverDownloadLabel(taskId)
+    @Synchronized fun resume(gid: Long) {
+        val task = active[gid] ?: return
+        if (!task.paused || task.importing) return
+        task.paused = false
+        Settings.putArchiverDownloadPaused(task.id, false)
+        launch(task)
     }
 
-    private fun notifyProgress(
-        gid: Long,
-        downloaded: Long,
-        total: Long,
-        speed: Long,
-        paused: Boolean
-    ) {
-        for (listener in listeners) {
-            listener.onProgress(gid, downloaded, total, speed, paused)
+    @Synchronized fun cancel(gid: Long) {
+        val task = active[gid] ?: return
+        if (task.importing) return
+        task.attempt++
+        task.call?.cancel()
+        active.remove(gid)
+        Settings.clearArchiverTask(gid, task.id)
+        if (task.part.exists() && !task.part.delete()) Log.w(TAG, "Cannot remove partial download")
+        listeners.forEach { it.onCancel(gid, task.id) }
+        refreshService()
+    }
+
+    // A resumed writer waits for the previous attempt to close before reading its offset.
+    private fun launch(task: Task) {
+        val attempt = ++task.attempt
+        task.importing = task.zip.isFile
+        ArchiverDownloadService.start(appContext, task.info.title, task.gid, task.info.token)
+        IoThreadPoolExecutor.instance.execute {
+            synchronized(task) {
+                if (task.attempt != attempt) return@execute
+                try {
+                    if (!task.importing) download(task, attempt)
+                    synchronized(this) {
+                        if (!current(task, attempt)) return@execute
+                        if (!task.importing && !task.part.renameTo(task.zip)) {
+                            throw IOException("Cannot publish ZIP")
+                        }
+                        task.importing = true
+                        task.total = task.zip.length()
+                        task.downloaded = task.total
+                        task.speed = 0
+                        publish(task)
+                    }
+                    val pages = ArchiverDownloadCompleter.importDownloadedZip(appContext, task.zip, task.info, task.id)
+                    main.post { finish(task, attempt, pages, null) }
+                } catch (failure: Exception) {
+                    main.post { finish(task, attempt, 0, failure) }
+                } finally {
+                    task.call = null
+                }
+            }
         }
     }
 
-    private fun notifySuccess(gid: Long, taskId: Long, zipFile: File) {
-        for (listener in listeners) {
-            listener.onSuccess(gid, taskId, zipFile)
+    private fun current(task: Task, attempt: Int) =
+        active[task.gid] === task && task.attempt == attempt && !task.paused
+
+    private fun download(task: Task, attempt: Int) {
+        val validator = Settings.getArchiverValidator(task.id)
+        val offset = if (validator == null) 0L else task.part.length()
+        val request = Request.Builder().url(task.url)
+        if (offset > 0) {
+            request.header("Range", "bytes=$offset-")
+            if (validator != null) request.header("If-Range", validator)
+        }
+        val call = client.newCall(request.build())
+        synchronized(this) {
+            if (!current(task, attempt)) return
+            task.call = call
+        }
+        call.execute().use { response ->
+            val code = response.code()
+            val range = response.header("Content-Range")
+            val entity = response.header("ETag")?.takeUnless { it.startsWith("W/") }
+                ?: response.header("Last-Modified")
+            if (code == 416 && offset > 0 && offset == task.total &&
+                validator == entity && range == "bytes */$offset") return
+            if (code != 200 && code != 206) throw IOException("HTTP $code")
+            val body = response.body() ?: throw IOException("Empty archive response")
+            val append = code == 206
+            val total = if (append) {
+                if (offset > 0 && entity != validator) throw IOException("Archive changed")
+                rangeTotal(range, offset, body.contentLength(), if (offset > 0) task.total else -1L)
+            } else body.contentLength()
+            val start = if (append) offset else 0L
+            val output = synchronized(this) {
+                if (!current(task, attempt)) return
+                task.total = total
+                task.downloaded = start
+                task.lastTime = SystemClock.elapsedRealtime()
+                task.lastBytes = start
+                Settings.putArchiverResponse(task.id, total, entity ?: if (append) validator else null)
+                FileOutputStream(task.part, append)
+            }
+            output.use { out ->
+                val input = body.byteStream()
+                val bytes = ByteArray(32 * 1024)
+                while (true) {
+                    if (task.attempt != attempt) return
+                    val n = input.read(bytes)
+                    if (n < 0) break
+                    out.write(bytes, 0, n)
+                    task.downloaded += n
+                    val now = SystemClock.elapsedRealtime()
+                    val elapsed = now - task.lastTime
+                    if (elapsed >= 500) {
+                        synchronized(this) {
+                            if (!current(task, attempt)) return
+                            task.speed = (task.downloaded - task.lastBytes) * 1000L / elapsed
+                            task.lastTime = now
+                            task.lastBytes = task.downloaded
+                            publish(task)
+                        }
+                    }
+                }
+                out.flush()
+            }
+            if (task.downloaded == 0L || total >= 0 && task.downloaded != total) {
+                throw IOException("Incomplete archive")
+            }
         }
     }
 
-    private fun notifyFailure(gid: Long, taskId: Long, e: Exception?) {
-        for (listener in listeners) {
-            listener.onFailure(gid, taskId, e)
+    @Synchronized
+    private fun finish(task: Task, attempt: Int, pages: Int, failure: Exception?) {
+        if (!current(task, attempt)) return
+        var error = failure
+        if (error == null) {
+            try {
+                val manager = EhApplication.getDownloadManager(appContext)
+                val label = Settings.getArchiverDownloadLabel(task.id)?.ifEmpty { null }
+                if (label != null) manager.addLabel(label)
+                task.info.pages = pages
+                manager.addDownload(task.info, label, DownloadInfo.STATE_FINISH)
+                val saved = manager.getDownloadInfo(task.gid)
+                check(saved != null && saved.state == DownloadInfo.STATE_FINISH && saved.label == label)
+            } catch (e: RuntimeException) {
+                error = e
+            }
         }
+        val canRetryImport = error != null && task.importing && task.zip.isFile
+        if (!canRetryImport) {
+            active.remove(task.gid)
+            Settings.clearArchiverTask(task.gid, task.id)
+        }
+        if (error == null) {
+            listeners.forEach { it.onSuccess(task.gid, task.id, task.zip) }
+            Toast.makeText(appContext, appContext.getString(R.string.stat_download_done_line_succeeded,
+                task.info.title.orEmpty()), Toast.LENGTH_LONG).show()
+        } else {
+            if (!task.importing && task.part.exists() && !task.part.delete()) Log.w(TAG, "Cannot clean failed part")
+            Log.w(TAG, "Archive transfer or import failed", error)
+            if (canRetryImport) {
+                task.importing = false
+                task.paused = true
+                Settings.putArchiverDownloadPaused(task.id, true)
+                publish(task)
+            } else {
+                listeners.forEach { it.onFailure(task.gid, task.id, error) }
+            }
+            val message = when {
+                error is ArchiverDownloadCompleter.PageFailure -> appContext.getString(
+                    R.string.archive_page_failed, error.page, error.count, task.zip.name)
+                task.zip.isFile -> appContext.getString(R.string.archive_kept, task.zip.name)
+                else -> appContext.getString(R.string.download_state_failed)
+            }
+            Toast.makeText(appContext, message, Toast.LENGTH_LONG).show()
+        }
+        if (!canRetryImport) refreshService()
     }
 
-    private fun notifyCancel(gid: Long, taskId: Long) {
-        for (listener in listeners) {
-            listener.onCancel(gid, taskId)
-        }
+    private fun refreshService() {
+        val visible = active.values.firstOrNull { !it.paused } ?: active.values.firstOrNull()
+        if (visible == null) ArchiverDownloadService.stop(appContext) else publish(visible)
     }
 
-    private fun toastOnMain(resId: Int) {
-        mainHandler.post {
-            Toast.makeText(appContext, resId, Toast.LENGTH_LONG).show()
+    private fun publish(task: Task) {
+        listeners.forEach { it.onProgress(task.gid, task.downloaded, task.total, task.speed, task.paused) }
+        if (task.paused && hasRunningTasks()) {
+            publish(active.values.first { !it.paused })
+            return
+        }
+        val remaining = if (task.speed > 0 && task.total >= task.downloaded)
+            (task.total - task.downloaded) * 1000L / task.speed else -1L
+        ArchiverDownloadService.updateProgress(appContext, task.info.title, task.gid, task.info.token,
+            task.downloaded, task.total, task.speed, remaining, task.paused)
+    }
+
+    @Synchronized private fun restore() {
+        val dir = archiveDir() ?: return
+        for ((gid, id) in Settings.pendingArchiverTasks()) {
+            if (active.containsKey(gid)) continue
+            val info = runCatching { Settings.getArchiverDownload(id) }.getOrNull()
+            val url = Settings.getArchiverDownloadUrl(id)
+            if (info == null || info.gid != gid || url.isNullOrEmpty()) {
+                Settings.clearArchiverTask(gid, id)
+                continue
+            }
+            val name = ArchiverDownloadCompleter.createFileName(info.title, gid)
+            val task = Task(id, info, url, dir, name)
+            active[gid] = task
+            if (task.paused) publish(task) else launch(task)
         }
     }
 
     companion object {
         private const val TAG = "ArchiverDownloader"
-        private const val BUFFER_SIZE = 8192
-        private const val NOTIFY_INTERVAL_MS = 500L
+        private val nextId = AtomicLong(System.currentTimeMillis())
+        private var instance: ArchiverDownloader? = null
 
-        @Volatile
-        private var sInstance: ArchiverDownloader? = null
+        private fun archiveDir() = AppConfig.getExternalArchiverDir() ?: AppConfig.getArchiverDir()
 
-        @JvmStatic
+        @JvmStatic @Synchronized
         fun getInstance(context: Context?): ArchiverDownloader? {
-            if (sInstance == null && context != null) {
-                sInstance = ArchiverDownloader(context.applicationContext)
-            }
-            return sInstance
+            if (instance == null && context != null) instance = ArchiverDownloader(context.applicationContext)
+            return instance
         }
 
-        @JvmStatic
-        fun resumePending(context: Context) {
-            val downloader = getInstance(context) ?: return
-            for (taskId in Settings.getPendingArchiverDownloadIds()) {
-                val info = Settings.getArchiverDownload(taskId)
-                if (info == null) {
-                    Settings.deleteArchiverDownloadUrl(taskId)
-                    Settings.deleteArchiverDownloadPaused(taskId)
-                    Settings.deleteArchiverDownloadTotal(taskId)
-                    Settings.deleteArchiverDownloadLabel(taskId)
-                    continue
-                }
-                if (downloader.activeTasks.containsKey(info.gid)) {
-                    continue
-                }
-                val url = Settings.getArchiverDownloadUrl(taskId)
-                val fileName = ArchiverDownloadCompleter.createFileName(info.title, info.gid)
-                val zipFile = downloader.resolveZipFile(fileName)
-                if (zipFile == null) {
-                    downloader.clearTaskSettings(info.gid, taskId)
-                    Toast.makeText(context, R.string.download_state_failed, Toast.LENGTH_LONG).show()
-                    continue
-                }
-                val total = Settings.getArchiverDownloadTotal(taskId)
-                if (zipFile.exists() && total > 0 && zipFile.length() >= total) {
-                    ArchiverDownloadCompleter.getInstance(context)
-                        ?.importDownloadedZip(zipFile, info, taskId)
-                    continue
-                }
-                if (url.isNullOrEmpty()) {
-                    downloader.clearTaskSettings(info.gid, taskId)
-                    Toast.makeText(context, R.string.download_state_failed, Toast.LENGTH_LONG).show()
-                    continue
-                }
-                if (Settings.getArchiverDownloadPaused(taskId)) {
-                    val task = ActiveTask(taskId, info.gid, url, fileName, zipFile, info)
-                    task.paused = true
-                    task.downloaded = if (zipFile.exists()) zipFile.length() else 0L
-                    task.total = if (total > 0) total else 0L
-                    downloader.activeTasks[info.gid] = task
-                    downloader.publishProgress(task, true)
-                    continue
-                }
-                downloader.startInternal(info, url, fileName, taskId, true)
-            }
+        @JvmStatic fun resumePending(context: Context) {
+            if (Settings.pendingArchiverTasks().isNotEmpty()) getInstance(context)?.restore()
         }
 
-        private fun resolveTotal(response: Response, offset: Long, contentLength: Long): Long {
-            val contentRange = response.header("Content-Range")
-            if (!contentRange.isNullOrEmpty()) {
-                val slash = contentRange.lastIndexOf('/')
-                if (slash >= 0 && slash < contentRange.length - 1) {
-                    val totalStr = contentRange.substring(slash + 1).trim()
-                    if (totalStr != "*") {
-                        val parsed = totalStr.toLongOrNull()
-                        if (parsed != null && parsed > 0) {
-                            return parsed
-                        }
-                    }
-                }
+        private val rangeFormat = Regex("bytes ([0-9]+)-([0-9]+)/([0-9]+)")
+        internal fun rangeTotal(header: String?, offset: Long, length: Long, previousTotal: Long): Long {
+            val match = rangeFormat.matchEntire(header.orEmpty().trim()) ?: throw IOException("Invalid Content-Range")
+            val (start, end, total) = match.destructured
+            val size = total.toLongOrNull() ?: throw IOException("Invalid total")
+            if (start.toLongOrNull() != offset || offset >= size || end.toLongOrNull() != size - 1 ||
+                length >= 0 && length != size - offset || previousTotal > 0 && previousTotal != size) {
+                throw IOException("Unexpected archive range")
             }
-            return if (contentLength > 0) offset + contentLength else 0L
-        }
-
-        private fun deleteZipFile(zipFile: File?) {
-            if (zipFile != null && zipFile.exists() && !zipFile.delete()) {
-                Log.w(TAG, "Failed to delete zip: ${zipFile.path}")
-            }
+            return size
         }
     }
 }

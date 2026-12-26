@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="personal_analytics_off">自用增强版未集成 Firebase 统计与崩溃上报。</string>
+    <string name="archive_reconnect">请重新选择这份压缩包，或选择所在文件夹批量恢复读取权限。原有条目会保留。</string>
+    <string name="archive_folder_access">Android 可长期授权的单个文件数量有限。选择压缩包所在文件夹，可让目录内的文件共用一次授权。</string>
+    <string name="archive_pick_folder">选择文件夹</string>
+    <string name="archive_pick_file">选择文件</string>
+    <string name="archive_folder_reconnected">已重新关联 %1$d 个压缩包。</string>
+    <string name="archive_in_use">请先暂停同一画廊的普通下载。</string>
+    <string name="archive_page_failed">第 %1$d 页导入失败，共 %2$d 页。已保留 %3$s，点继续可重试。</string>
+    <string name="archive_kept">导入失败，已保留 %1$s，点继续可重试。</string>
+    <string name="export_choose_again">重新选择保存位置</string>
+</resources>

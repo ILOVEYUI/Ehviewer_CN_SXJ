@@ -27,7 +27,6 @@ import android.graphics.Color;
 import android.graphics.drawable.ColorDrawable;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.NinePatchDrawable;
-import android.net.Uri;
 import android.os.Bundle;
 import android.util.Log;
 import android.view.Gravity;
@@ -102,7 +101,6 @@ import org.greenrobot.eventbus.EventBus;
 import org.greenrobot.eventbus.Subscribe;
 import org.greenrobot.eventbus.ThreadMode;
 
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.LinkedList;
 import java.util.List;
@@ -127,6 +125,7 @@ public class DownloadsScene extends ToolbarScene
 
     public static final String KEY_ACTION = "action";
     private static final String KEY_LABEL = "label";
+    private static final String KEY_RECONNECT = "archive_reconnect_gid";
 
     public static final String ACTION_CLEAR_DOWNLOAD_SERVICE = "clear_download_service";
 
@@ -338,6 +337,7 @@ public class DownloadsScene extends ToolbarScene
 
     private void onRestore(@NonNull Bundle savedInstanceState) {
         mLabel = savedInstanceState.getString(KEY_LABEL);
+        mArchiveImporter.setReconnectGid(savedInstanceState.getLong(KEY_RECONNECT, -1L));
         updateForLabel();
     }
 
@@ -345,6 +345,7 @@ public class DownloadsScene extends ToolbarScene
     public void onSaveInstanceState(@NonNull Bundle outState) {
         super.onSaveInstanceState(outState);
         outState.putString(KEY_LABEL, mLabel);
+        outState.putLong(KEY_RECONNECT, mArchiveImporter.getReconnectGid());
     }
 
     @Nullable
@@ -507,7 +508,7 @@ public class DownloadsScene extends ToolbarScene
         mRecyclerView.setOnItemClickListener(this);
         mRecyclerView.setOnItemLongClickListener(this);
         mRecyclerView.setChoiceMode(MyEasyRecyclerView.CHOICE_MODE_MULTIPLE_CUSTOM);
-        mRecyclerView.setCustomCheckedListener(new DownloadChoiceListener(this));
+        mRecyclerView.setCustomCheckedListener(new DownloadChoiceListener(this, mBatchActions, mPaginationController));
 //        mRecyclerView.setOnGenericMotionListener(this::onGenericMotion);
         // Cancel change animation
         RecyclerView.ItemAnimator itemAnimator = mRecyclerView.getItemAnimator();
@@ -531,9 +532,8 @@ public class DownloadsScene extends ToolbarScene
             }
         }
 
-        if (mInitPosition >= 0 && mPaginationController.indexPage != 1) {
+        if (mInitPosition >= 0 && mList != null && mInitPosition < mList.size()) {
             mPaginationController.initPage(mInitPosition);
-            mRecyclerView.scrollToPosition(listIndexInPage(mInitPosition));
             mInitPosition = -1;
         }
     }
@@ -575,6 +575,7 @@ public class DownloadsScene extends ToolbarScene
         super.onDestroyView();
 
         mGuideHelper.destroy();
+        mBatchActions.endSelection();
         if (null != mRecyclerView) {
             mRecyclerView.stopScroll();
             mRecyclerView = null;
@@ -587,6 +588,7 @@ public class DownloadsScene extends ToolbarScene
         mRecyclerView = null;
         mViewTransition = null;
         mAdapter = null;
+        if (mOriginalAdapter != null) mOriginalAdapter.releaseThumbnails();
         mOriginalAdapter = null;
         mLayoutManager = null;
         mDragDropManager = null;
@@ -781,42 +783,16 @@ public class DownloadsScene extends ToolbarScene
                 return false;
             }
 
-            DownloadInfo downloadInfo = list.get(positionInList(position));
-            Intent intent = new Intent(activity, GalleryActivity.class);
-            // Check if this is an imported archive
+            int actualPosition = positionInList(position);
+            if (position >= getPageItemCount() || actualPosition >= list.size()) return false;
+            DownloadInfo downloadInfo = list.get(actualPosition);
             if (downloadInfo.archiveUri != null && downloadInfo.archiveUri.startsWith("content://")) {
-                // This is an imported archive, ensure URI permission is available
-                Uri archiveUri = Uri.parse(downloadInfo.archiveUri);
-                try {
-                    // Test if we can access the URI
-                    try (InputStream testStream = getEHContext().getContentResolver().openInputStream(archiveUri)) {
-                        if (testStream == null) {
-                            Toast.makeText(getEHContext(), R.string.archive_not_accessible, Toast.LENGTH_SHORT).show();
-                            return true;
-                        }
-                    }
-                } catch (SecurityException e) {
-                    // Try to restore permission
-                    try {
-                        getEHContext().getContentResolver().takePersistableUriPermission(archiveUri,
-                                Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                    } catch (Exception ex) {
-                        Toast.makeText(getEHContext(), R.string.archive_permission_lost, Toast.LENGTH_LONG).show();
-                        Analytics.recordException(ex);
-                        return true;
-                    }
-                } catch (Exception e) {
-                    Toast.makeText(getEHContext(), R.string.archive_not_accessible, Toast.LENGTH_SHORT).show();
-                    return true;
-                }
-                intent.setAction(Intent.ACTION_VIEW);
-                intent.setData(archiveUri);
-            } else {
-                // This is a normal download, use ACTION_EH
-                intent.setAction(GalleryActivity.ACTION_EH);
-                intent.putExtra(GalleryActivity.KEY_GALLERY_INFO, downloadInfo);
+                mArchiveImporter.open(downloadInfo, filePickerLauncher);
+                return true;
             }
-//            startActivity(intent);
+            Intent intent = new Intent(activity, GalleryActivity.class);
+            intent.setAction(GalleryActivity.ACTION_EH);
+            intent.putExtra(GalleryActivity.KEY_GALLERY_INFO, downloadInfo);
             galleryActivityLauncher.launch(intent);
             return true;
         }
@@ -878,13 +854,7 @@ public class DownloadsScene extends ToolbarScene
         if (mList != list) {
             return;
         }
-        if (mAdapter != null) {
-            mAdapter.notifyItemInserted(position);
-        }
-        if (downloadLabelDraw != null) {
-            downloadLabelDraw.updateDownloadLabels();
-        }
-        updateView();
+        onReload();
     }
 
     @Override
@@ -896,10 +866,8 @@ public class DownloadsScene extends ToolbarScene
         updateView();
 
         int index = mList.indexOf(newInfo);
-        if (index >= 0 && mAdapter != null) {
-//            mSpiderInfoMap.put(info.gid,getSpiderInfo(info));
-            mAdapter.notifyItemChanged(listIndexInPage(index));
-        }
+        int local = listIndexInPage(index);
+        if (local >= 0 && mAdapter != null) mAdapter.notifyItemChanged(local);
         List<DownloadInfo> infos = new ArrayList<>();
         infos.add(newInfo);
         mPaginationController.fetchSpiderInfo(infos);
@@ -907,13 +875,12 @@ public class DownloadsScene extends ToolbarScene
 
     @Override
     public void onUpdate(@NonNull DownloadInfo info, @NonNull List<DownloadInfo> list, LinkedList<DownloadInfo> mWaitList) {
-        if (mList != list && !mList.contains(info)) {
+        if (mList == null || (mList != list && !mList.contains(info))) {
             return;
         }
         int index = mList.indexOf(info);
-        if (index >= 0 && mAdapter != null) {
-            mAdapter.notifyItemChanged(listIndexInPage(index));
-        }
+        int local = listIndexInPage(index);
+        if (local >= 0 && mAdapter != null) mAdapter.notifyItemChanged(local);
     }
 
     @SuppressLint("NotifyDataSetChanged")
@@ -927,6 +894,18 @@ public class DownloadsScene extends ToolbarScene
     @SuppressLint("NotifyDataSetChanged")
     @Override
     public void onReload() {
+        if (mRecyclerView == null) return;
+        if (mList != null && mBackList != null && mList != mBackList) {
+            java.util.HashSet<Long> live = new java.util.HashSet<>();
+            for (DownloadInfo info : mBackList) live.add(info.gid);
+            List<DownloadInfo> visible = new ArrayList<>();
+            for (DownloadInfo info : mList) if (live.contains(info.gid)) visible.add(info);
+            mList = visible;
+        }
+        updateTitle();
+        mPaginationController.updatePaginationIndicator();
+        mPaginationController.queryUnreadSpiderInfo();
+        onUpdateLabels();
         if (mAdapter != null) {
             mAdapter.notifyDataSetChanged();
         }
@@ -953,18 +932,15 @@ public class DownloadsScene extends ToolbarScene
 
     @Override
     public void onRemove(@NonNull DownloadInfo info, @NonNull List<DownloadInfo> list, int position) {
-        if (mList != list) {
-            return;
-        }
-        if (mAdapter != null) {
-            mAdapter.notifyItemRemoved(listIndexInPage(position));
-        }
-        updateView();
+        if (mList != list && mBackList != list) return;
+        onReload();
     }
 
     @Override
     public void onUpdateLabels() {
-        // TODO
+        if (downloadLabelDraw != null && isAdded() && mRecyclerView != null) {
+            downloadLabelDraw.updateDownloadLabels();
+        }
     }
 
     @Nullable
@@ -974,23 +950,8 @@ public class DownloadsScene extends ToolbarScene
 
     // DownloadAdapterCallback 接口实现
     @Override
-    public int getIndexPage() {
-        return mPaginationController.indexPage;
-    }
-
-    @Override
-    public int getPageSize() {
-        return mPaginationController.pageSize;
-    }
-
-    @Override
-    public int getPaginationSize() {
-        return mPaginationController.paginationSize;
-    }
-
-    @Override
-    public boolean isCanPagination() {
-        return mPaginationController.isCanPagination();
+    public int getPageItemCount() {
+        return mPaginationController.getPageItemCount();
     }
 
     @Override
@@ -1127,8 +1088,12 @@ public class DownloadsScene extends ToolbarScene
         if (!isAdded()) {
             return;
         }
+        if (mOriginalAdapter != null) mOriginalAdapter.releaseThumbnails();
         mOriginalAdapter = new DownloadAdapter(this, this);
         mOriginalAdapter.setHasStableIds(true);
+        mPaginationController.indexPage = 1;
+        mPaginationController.bindPageChangeListener(mOriginalAdapter, mRecyclerView);
+        mPaginationController.updatePaginationIndicator();
         // 避免重复创建包装适配器，直接使用原始适配器
         mAdapter = mOriginalAdapter;
         if (mRecyclerView != null) {

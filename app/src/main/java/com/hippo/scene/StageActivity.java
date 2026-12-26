@@ -576,20 +576,13 @@ public abstract class StageActivity extends EhActivity {
     @Override
     public void onBackPressed() {
         int size = mSceneTagList.size();
-        String tag = mSceneTagList.get(size - 1);
-        SceneFragment scene;
-        Fragment fragment = getSupportFragmentManager().findFragmentByTag(tag);
-        if (fragment == null) {
-            Log.e(TAG, "onBackPressed: Can't find scene by tag: " + tag);
-            return;
+        Fragment current = size == 0 ? null :
+                getSupportFragmentManager().findFragmentByTag(mSceneTagList.get(size - 1));
+        if (current instanceof SceneFragment) {
+            ((SceneFragment) current).onBackPressed();
+        } else {
+            super.onBackPressed();
         }
-        if (!(fragment instanceof SceneFragment)) {
-            Log.e(TAG, "onBackPressed: The fragment is not SceneFragment");
-            return;
-        }
-
-        scene = (SceneFragment) fragment;
-        scene.onBackPressed();
     }
 
     public SceneFragment findSceneByTag(String tag) {

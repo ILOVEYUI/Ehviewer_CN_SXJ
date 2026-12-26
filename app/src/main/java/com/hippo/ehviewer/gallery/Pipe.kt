@@ -37,7 +37,7 @@ internal class Pipe(private val capacity: Int) {
             synchronized(this@Pipe) {
                 val bytes = ByteArray(1)
                 return if (read(bytes, 0, 1) != -1) {
-                    bytes[0].toInt()
+                    bytes[0].toInt() and 0xff
                 } else {
                     -1
                 }
@@ -64,6 +64,7 @@ internal class Pipe(private val capacity: Int) {
                             try {
                                 (this@Pipe as Object).wait()
                             } catch (e: InterruptedException) {
+                                Thread.currentThread().interrupt()
                                 throw IOException("The thread interrupted", e)
                             }
                         }
@@ -121,6 +122,7 @@ internal class Pipe(private val capacity: Int) {
                         try {
                             (this@Pipe as Object).wait()
                         } catch (e: InterruptedException) {
+                            Thread.currentThread().interrupt()
                             throw IOException("The thread interrupted", e)
                         }
                     } else {

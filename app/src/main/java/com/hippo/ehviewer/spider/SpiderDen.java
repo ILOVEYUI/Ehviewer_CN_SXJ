@@ -17,9 +17,7 @@
 package com.hippo.ehviewer.spider;
 
 import android.content.Context;
-import android.graphics.BitmapFactory;
 import android.os.Looper;
-import android.webkit.MimeTypeMap;
 
 import androidx.annotation.NonNull;
 import androidx.annotation.Nullable;
@@ -32,19 +30,16 @@ import com.hippo.ehviewer.client.EhUtils;
 import com.hippo.ehviewer.client.data.GalleryInfo;
 import com.hippo.ehviewer.gallery.GalleryProvider2;
 import com.hippo.io.UniFileInputStreamPipe;
-import com.hippo.io.UniFileOutputStreamPipe;
 import com.hippo.streampipe.InputStreamPipe;
-import com.hippo.streampipe.OutputStreamPipe;
 import com.hippo.unifile.FilenameFilter;
 import com.hippo.unifile.UniFile;
 import com.hippo.lib.yorozuya.FileUtils;
-import com.hippo.lib.yorozuya.IOUtils;
 import com.hippo.lib.yorozuya.MathUtils;
 import com.hippo.lib.yorozuya.Utilities;
 
 import java.io.File;
 import java.io.IOException;
-import java.io.OutputStream;
+import java.io.InputStream;
 import java.util.Locale;
 
 public final class SpiderDen {
@@ -99,15 +94,7 @@ public final class SpiderDen {
         if (Looper.getMainLooper().getThread() == Thread.currentThread()) {
             return dirname;
         }
-        try {
-            UniFile existing = parentDir.findFile(dirname);
-            if (existing != null && existing.isDirectory()) {
-                return dirname;
-            }
-        } catch (Exception e) {
-            android.util.Log.w("SpiderDen", "Failed to check existing download directory", e);
-            return dirname;
-        }
+        if (!parentDir.confirmsMissingChild(dirname)) return dirname;
         EhDB.putDownloadDirname(galleryInfo.gid, sanitized);
         return sanitized;
     }
@@ -308,7 +295,7 @@ public final class SpiderDen {
         for (String extension : GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS) {
             String filename = generateImageFilename(index, extension);
             UniFile file = dir.findFile(filename);
-            if (file != null) {
+            if (file != null && file.isFile() && ImageFiles.isComplete(file)) {
                 return file;
             }
         }
@@ -351,45 +338,31 @@ public final class SpiderDen {
             return false;
         }
 
-        OutputStream os = null;
         try {
-            // Get extension
-            String extension;
-            BitmapFactory.Options options = new BitmapFactory.Options();
-            options.inJustDecodeBounds = true;
             pipe.obtain();
-            BitmapFactory.decodeStream(pipe.open(), null, options);
-            pipe.close();
-            extension = MimeTypeMap.getSingleton().getExtensionFromMimeType(options.outMimeType);
-            if (extension != null) {
-                extension = '.' + extension;
-            } else {
-                return false;
-            }
-            // Fix extension
-            extension = fixExtension(extension);
-            // Copy from cache to download dir
-            UniFile file = dir.createFile(generateImageFilename(index, extension));
-            if (file == null) {
-                return false;
-            }
-            os = file.openOutputStream();
-            IOUtils.copy(pipe.open(), os);
+            java.io.BufferedInputStream cached = new java.io.BufferedInputStream(pipe.open());
+            cached.mark(12);
+            String extension = ImageFiles.extension(cached);
+            cached.reset();
+            ImageFiles.write(dir, generateImageFilename(index, extension), cached, -1, null);
             return true;
         } catch (IOException e) {
             return false;
         } finally {
-            IOUtils.closeQuietly(os);
             pipe.close();
             pipe.release();
         }
+    }
+
+    boolean ensureDownloaded(int index) {
+        return containInDownloadDir(index) || copyFromCacheToDownloadDir(index);
     }
 
     public boolean contain(int index) {
         if (mMode == SpiderQueen.MODE_READ) {
             return containInCache(index) || containInDownloadDir(index);
         } else if (mMode == SpiderQueen.MODE_DOWNLOAD) {
-            return containInDownloadDir(index) || copyFromCacheToDownloadDir(index);
+            return ensureDownloaded(index);
         } else {
             return false;
         }
@@ -406,7 +379,7 @@ public final class SpiderDen {
         return (mode == SpiderQueen.MODE_READ && containInCache(index)) || containInDownloadDir(index);
     }
 
-    private boolean removeFromCache(int index) {
+    public boolean removeFromCache(int index) {
         if (sCache == null) {
             return false;
         }
@@ -415,79 +388,27 @@ public final class SpiderDen {
         return sCache.remove(key);
     }
 
-    private boolean removeFromDownloadDir(int index) {
+    /** @return true if a complete page was published in the download directory. */
+    boolean writeImage(int index, String extension, boolean refresh, InputStream in, long length,
+                       ImageFiles.Progress progress) throws IOException {
         UniFile dir = getDownloadDir();
-        if (dir == null) {
-            return false;
-        }
-
-        boolean result = false;
-        for (int i = 0, n = GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS.length; i < n; i++) {
-            String filename = generateImageFilename(index, GalleryProvider2.SUPPORT_IMAGE_EXTENSIONS[i]);
-            UniFile file = dir.subFile(filename);
-            if (file != null) {
-                result |= file.delete();
+        UniFile previous = refresh && dir != null ? findImageFile(dir, index) : null;
+        if (shouldWriteToDownloadDir() || previous != null) {
+            if (dir == null && ensureDownloadDirExists()) dir = getDownloadDir();
+            if (dir != null) {
+                String name = generateImageFilename(index, fixExtension(extension));
+                ImageFiles.write(dir, name, in, length, progress);
+                if (previous != null && !name.equals(previous.getName())) ImageFiles.discard(previous);
+                removeFromCache(index);
+                return true;
             }
+            if (isDownloadMode()) throw new IOException("Download directory unavailable");
         }
-        return result;
+        if (sCache == null) throw new IOException("Page cache unavailable");
+        sCache.write(EhCacheKeyFactory.getImageKey(mGid, index),
+                out -> ImageFiles.transfer(in, out, length, progress));
+        return false;
     }
-
-    public boolean remove(int index) {
-        boolean result = removeFromCache(index);
-        result |= removeFromDownloadDir(index);
-        return result;
-    }
-
-    @Nullable
-    private OutputStreamPipe openCacheOutputStreamPipe(int index) {
-        if (sCache == null) {
-            return null;
-        }
-
-        String key = EhCacheKeyFactory.getImageKey(mGid, index);
-        return sCache.getOutputStreamPipe(key);
-    }
-
-    /**
-     * @param extension without dot
-     */
-    @Nullable
-    private OutputStreamPipe openDownloadOutputStreamPipe(int index, @Nullable String extension) {
-        UniFile dir = getDownloadDir();
-        if (dir == null) {
-            return null;
-        }
-        if (extension==null||!extension.contains(".")){
-            extension = fixExtension('.' + extension);
-        }else {
-            extension = fixExtension(extension);
-        }
-
-        UniFile file = dir.createFile(generateImageFilename(index, extension));
-        if (file != null) {
-            return new UniFileOutputStreamPipe(file);
-        } else {
-            return null;
-        }
-    }
-
-    @Nullable
-    public OutputStreamPipe openOutputStreamPipe(int index, @Nullable String extension) {
-        if (mMode == SpiderQueen.MODE_READ) {
-            if (shouldSyncDownloadWhileReading() && ensureDownloadDirExists()) {
-                OutputStreamPipe pipe = openDownloadOutputStreamPipe(index, extension);
-                if (pipe != null) {
-                    return pipe;
-                }
-            }
-            return openCacheOutputStreamPipe(index);
-        } else if (mMode == SpiderQueen.MODE_DOWNLOAD) {
-            return openDownloadOutputStreamPipe(index, extension);
-        } else {
-            return null;
-        }
-    }
-
 
     @Nullable
     private InputStreamPipe openCacheInputStreamPipe(int index) {

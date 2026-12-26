@@ -112,13 +112,8 @@ class FileDescriptorRandomAccessFile implements UniRandomAccessFile {
             closed = true;
         }
 
+        // The ParcelFileDescriptor owns the descriptor returned by getFileDescriptor().
         pfd.close();
-
-        try {
-            Os.close(fd);
-        } catch (ErrnoException e) {
-            throw new IOException("An ErrnoException occurs", e);
-        }
     }
 
     @Override

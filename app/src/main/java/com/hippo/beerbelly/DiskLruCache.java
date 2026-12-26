@@ -554,7 +554,7 @@ public final class DiskLruCache implements Closeable {
             if (success) {
                 if (dirty.exists()) {
                     File clean = entry.getCleanFile(i);
-                    dirty.renameTo(clean);
+                    if (!dirty.renameTo(clean)) throw new IOException("Cannot publish cache entry");
                     long oldLength = entry.lengths[i];
                     long newLength = clean.length();
                     entry.lengths[i] = newLength;
@@ -818,8 +818,7 @@ public final class DiskLruCache implements Closeable {
                     try {
                         outputStream = new FileOutputStream(dirtyFile);
                     } catch (FileNotFoundException e2) {
-                        // We are unable to recover. Silently eat the writes.
-                        return NULL_OUTPUT_STREAM;
+                        throw e2;
                     }
                 }
                 return new FaultHidingOutputStream(outputStream);
@@ -846,7 +845,7 @@ public final class DiskLruCache implements Closeable {
         public void commit() throws IOException {
             if (hasErrors) {
                 completeEdit(this, false);
-                remove(entry.key); // The previous entry is stale.
+                throw new IOException("Incomplete cache write");
             } else {
                 completeEdit(this, true);
             }
@@ -862,7 +861,7 @@ public final class DiskLruCache implements Closeable {
         }
 
         public void abortUnlessCommitted() {
-            if (!committed) {
+            if (!committed && entry.currentEditor == this) {
                 try {
                     abort();
                 } catch (IOException ignored) {

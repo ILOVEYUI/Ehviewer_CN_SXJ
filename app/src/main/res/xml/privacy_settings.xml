@@ -16,7 +16,9 @@
         app:summaryOn="@string/settings_privacy_secure_summary" />
 
     <com.hippo.preference.SwitchPreference
-        android:defaultValue="true"
+        android:defaultValue="false"
+        android:enabled="false"
+        android:persistent="false"
         android:key="enable_analytics"
         android:title="@string/settings_privacy_enable_analytics" />
 
@@ -24,7 +26,7 @@
         android:key="about_analytics"
         android:title="@string/settings_privacy_about_analytics"
         app:allowDividerAbove="true"
-        app:dialogMessage="@string/analytics_explain"
+        app:dialogMessage="@string/personal_analytics_off"
         app:dialogMessageHtml="true"
         app:dialogMessageLinkify="true" />
 </PreferenceScreen>

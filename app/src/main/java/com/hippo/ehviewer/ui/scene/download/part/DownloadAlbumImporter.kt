@@ -39,7 +39,7 @@ import com.hippo.lib.yorozuya.Utilities
 import com.hippo.unifile.UniFile
 import com.hippo.util.FileUtils.Companion.copyFile
 import com.hippo.util.NaturalComparator
-import java.util.Collections
+import com.hippo.ehviewer.spider.ImageFiles
 
 /**
  * 将本地图片文件夹复制为已完成画廊。
@@ -64,7 +64,6 @@ class DownloadAlbumImporter(private val mHost: Host) {
     fun importLocalAlbum(folderPickerLauncher: ActivityResultLauncher<Intent?>) {
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
         intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-        intent.addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         intent.addFlags(Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
 
         try {
@@ -86,22 +85,7 @@ class DownloadAlbumImporter(private val mHost: Host) {
 
         val context: Context = mHost.eHContext ?: return
 
-        try {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION
-            )
-            Log.d(TAG, "Successfully obtained persistent URI permission for: $uri")
-        } catch (e: SecurityException) {
-            Log.e(TAG, "Failed to obtain persistent URI permission for: $uri", e)
-            Toast.makeText(context, R.string.import_album_failed, Toast.LENGTH_LONG).show()
-            return
-        } catch (e: Exception) {
-            Log.e(TAG, "Unexpected error when obtaining URI permission for: $uri", e)
-            Toast.makeText(context, R.string.import_album_failed, Toast.LENGTH_SHORT).show()
-            return
-        }
-
+        // Album images are copied during this picker grant. The source tree is not retained.
         Toast.makeText(context, R.string.import_album_processing, Toast.LENGTH_LONG).show()
         Thread(Runnable { processAlbumFolder(uri) }).start()
     }
@@ -138,24 +122,21 @@ class DownloadAlbumImporter(private val mHost: Host) {
                 return
             }
 
-            Collections.sort<UniFile?>(
-                images,
-                Comparator { left: UniFile?, right: UniFile? ->
-                    NaturalComparator().compare(
-                        left!!.getName(),
-                        right!!.getName()
-                    )
-                })
-
             if (Settings.getDownloadLocation() == null) {
                 showToast(R.string.settings_download_invalid_download_location)
                 return
             }
 
             gid = System.currentTimeMillis()
+            while (downloadManager?.containDownloadInfo(gid) == true || EhDB.getDownloadDirname(gid) != null) gid++
             val downloadInfo = createAlbumDownloadInfo(gid, sourceDir, archiveUri, images.size)
             val spiderDen = SpiderDen(downloadInfo)
             spiderDen.setMode(SpiderQueen.MODE_DOWNLOAD)
+            if (spiderDen.downloadDirName?.exists() == true) {
+                cleanupFailedImport(gid, null)
+                showFailed()
+                return
+            }
             if (!spiderDen.prepareDownloadStorage()) {
                 cleanupFailedImport(gid, null)
                 showFailed()
@@ -169,17 +150,10 @@ class DownloadAlbumImporter(private val mHost: Host) {
                 return
             }
 
-            val copiedCount = copyImages(images, downloadDir)
-            if (copiedCount == 0) {
-                cleanupFailedImport(gid, downloadDir)
-                showFailed()
-                return
-            }
-
-            downloadInfo.total = copiedCount
-            downloadInfo.finished = copiedCount
-            writeSpiderInfo(context, spiderDen, gid, copiedCount)
-            copyThumb(images.get(0)!!, downloadDir)
+            copyImages(images, downloadDir)
+            val copiedCount = images.size
+            writeSpiderInfo(downloadDir, gid, copiedCount)
+            copyThumb(images.first(), downloadDir)
 
             if (downloadManager == null) {
                 cleanupFailedImport(gid, downloadDir)
@@ -187,17 +161,25 @@ class DownloadAlbumImporter(private val mHost: Host) {
                 return
             }
 
-            val downloadList: MutableList<DownloadInfo?> = ArrayList<DownloadInfo?>()
-            downloadList.add(downloadInfo)
-            downloadManager.addDownload(downloadList)
-            mHost.runOnUiThread {
-                Toast.makeText(
-                    context,
-                    context.getString(R.string.import_album_success, copiedCount),
-                    Toast.LENGTH_SHORT
-                ).show()
-                mHost.updateForLabel()
-                mHost.updateView()
+            android.os.Handler(android.os.Looper.getMainLooper()).post {
+                if (downloadManager.findArchive(archiveUri) != null) {
+                    com.hippo.util.IoThreadPoolExecutor.instance.execute { cleanupFailedImport(gid, downloadDir) }
+                    showToast(R.string.import_album_already_imported)
+                    return@post
+                }
+                try {
+                    downloadManager.addDownload(listOf(downloadInfo))
+                } catch (e: RuntimeException) {
+                    com.hippo.util.IoThreadPoolExecutor.instance.execute { cleanupFailedImport(gid, downloadDir) }
+                    showFailed()
+                    return@post
+                }
+                if (mHost.eHContext != null) {
+                    Toast.makeText(context, context.getString(R.string.import_album_success, copiedCount),
+                        Toast.LENGTH_SHORT).show()
+                    mHost.updateForLabel()
+                    mHost.updateView()
+                }
             }
         } catch (e: Exception) {
             Log.e(TAG, "Failed to process album folder", e)
@@ -236,44 +218,23 @@ class DownloadAlbumImporter(private val mHost: Host) {
         return downloadInfo
     }
 
-    private fun copyImages(images: MutableList<UniFile?>, downloadDir: UniFile): Int {
-        var copiedCount = 0
-        for (i in images.indices) {
-            val picture = images[i]
-            if (picture == null || !picture.isFile()) {
-                continue
-            }
-            val extension = getImageExtension(picture.getName())
-            val newName = SpiderDen.generateImageFilename(copiedCount, extension)
-            var destFile = downloadDir.findFile(newName)
-            if (destFile != null && destFile.exists() && !destFile.delete()) {
-                continue
-            }
-            destFile = downloadDir.createFile(newName)
-            if (destFile == null) {
-                Log.e(TAG, "Failed to create file: $newName")
-                continue
-            }
-            if (!copyFile(picture, destFile, false)) {
-                Log.e(TAG, "Failed to copy file: " + picture.getName() + " to " + newName)
-                destFile.delete()
-                continue
-            }
-            copiedCount++
+    private fun copyImages(images: List<UniFile>, downloadDir: UniFile) {
+        for ((index, picture) in images.withIndex()) {
+            val name = SpiderDen.generateImageFilename(index, getImageExtension(picture.name))
+            val size = picture.length().takeIf { it > 0 } ?: -1L
+            picture.openInputStream().use { ImageFiles.write(downloadDir, name, it, size, null) }
         }
-        return copiedCount
     }
 
-    private fun writeSpiderInfo(context: Context, spiderDen: SpiderDen, gid: Long, pages: Int) {
+    private fun writeSpiderInfo(dir: UniFile, gid: Long, pages: Int) {
         val spiderInfo = SpiderInfo()
         spiderInfo.gid = gid
         spiderInfo.token = LOCAL_TOKEN
         spiderInfo.pages = pages
         spiderInfo.previewPages = 0
         spiderInfo.previewPerPage = 0
-        spiderInfo.startPage = 0
-        spiderInfo.pTokenMap = SparseArray<String?>(pages)
-        spiderInfo.writeNewSpiderInfoToLocal(spiderDen, context.getApplicationContext())
+        spiderInfo.pTokenMap = SparseArray()
+        spiderInfo.writeToDirectory(dir)
     }
 
     private fun copyThumb(firstImage: UniFile, downloadDir: UniFile) {
@@ -315,21 +276,19 @@ class DownloadAlbumImporter(private val mHost: Host) {
         return dir
     }
 
-    private fun collectImageFiles(root: UniFile): MutableList<UniFile?> {
-        val images: MutableList<UniFile?> = ArrayList<UniFile?>()
-        collectImageFilesRecursive(root, images)
-        return images
-    }
-
-    private fun collectImageFilesRecursive(dir: UniFile, images: MutableList<UniFile?>) {
-        val children = dir.listFiles() ?: return
-        for (child in children) {
-            if (child.isDirectory()) {
-                collectImageFilesRecursive(child, images)
-            } else if (isImageFile(child)) {
-                images.add(child)
+    private fun collectImageFiles(root: UniFile): List<UniFile> {
+        val images = ArrayList<UniFile>()
+        val order = NaturalComparator()
+        fun collect(dir: UniFile) {
+            val children = dir.listFiles() ?: throw java.io.IOException("Cannot list album")
+            // Sort each chapter separately so two chapters with 001.jpg do not interleave.
+            children.sortWith { a, b -> order.compare(a.name, b.name) }
+            for (child in children) {
+                if (child.isDirectory) collect(child) else if (isImageFile(child)) images.add(child)
             }
         }
+        collect(root)
+        return images
     }
 
     private fun isImageFile(file: UniFile?): Boolean {
@@ -365,7 +324,7 @@ class DownloadAlbumImporter(private val mHost: Host) {
     private fun cleanupFailedImport(gid: Long, downloadDir: UniFile?) {
         if (downloadDir != null) {
             try {
-                downloadDir.delete()
+                if (!downloadDir.delete()) Log.w(TAG, "Cannot clean incomplete album")
             } catch (e: Exception) {
                 Log.w(TAG, "Failed to delete incomplete album directory", e)
             }

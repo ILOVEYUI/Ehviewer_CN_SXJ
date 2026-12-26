@@ -49,7 +49,14 @@ public final class EhFilter {
     }
 
     private EhFilter() {
-        List<Filter> list = EhDB.getAllFilter();
+        replaceFilters(EhDB.getAllFilter());
+    }
+
+    public synchronized void replaceFilters(List<Filter> list) {
+        mTitleFilterList.clear();
+        mUploaderFilterList.clear();
+        mTagFilterList.clear();
+        mTagNamespaceFilterList.clear();
         for (int i = 0, n = list.size(); i < n; i++) {
             Filter filter = list.get(i);
             switch (filter.mode) {

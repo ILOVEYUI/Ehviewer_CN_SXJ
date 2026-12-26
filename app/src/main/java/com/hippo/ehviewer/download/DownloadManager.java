@@ -18,8 +18,6 @@ package com.hippo.ehviewer.download;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.content.Intent;
-import android.net.Uri;
 import android.os.AsyncTask;
 import android.os.Handler;
 import android.os.Looper;
@@ -74,7 +72,6 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
     // label and info list map, without default label info list
     private final Map<String, LinkedList<DownloadInfo>> mMap;
 
-    private final Map<String, Long> mLabelCountMap;
     // All labels without default label
     private final List<DownloadLabel> mLabelList;
     // Store download info with default label
@@ -92,6 +89,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
     private DownloadInfo mCurrentTask;
     @Nullable
     private SpiderQueen mCurrentSpider;
+    private volatile long mDownloadGeneration;
 
     private final ConcurrentPool<NotifyTask> mNotifyTaskPool = new ConcurrentPool<>(5);
 
@@ -123,17 +121,6 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         for (int i = 0, n = allInfoList.size(); i < n; i++) {
             DownloadInfo info = allInfoList.get(i);
 
-            if (info.archiveUri != null && info.archiveUri.startsWith("content://")) {
-                try {
-                    Uri uri = Uri.parse(info.archiveUri);
-                    mContext.getContentResolver().takePersistableUriPermission(uri,
-                            Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                } catch (Exception e) {
-                    // Permission might already be taken or URI might be invalid
-                    android.util.Log.w("DownloadManager", "Failed to restore URI permission for " + info.archiveUri, e);
-                }
-            }
-
             // Add to all info map
             allInfoMap.put(info.gid, info);
 
@@ -149,12 +136,6 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                 }
             }
             list.add(info);
-        }
-
-        mLabelCountMap = new HashMap<>();
-
-        for (Map.Entry<String, LinkedList<DownloadInfo>> entry : map.entrySet()) {
-            mLabelCountMap.put(entry.getKey(), (long) entry.getValue().size());
         }
 
         mWaitList = new LinkedList<>();
@@ -221,18 +202,19 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         return mLabelList;
     }
 
-    @Nullable
     public long getLabelCount(String label) {
-        try {
-            if (mLabelCountMap.containsKey(label)) {
-                return mLabelCountMap.get(label);
-            } else {
-                return 0;
-            }
-        } catch (NullPointerException e) {
-            Analytics.recordException(e);
-            return 0;
+        List<DownloadInfo> list = getInfoListForLabel(label);
+        return list == null ? 0 : list.size();
+    }
+
+    @Nullable
+    public DownloadInfo findArchive(@Nullable String archiveUri) {
+        if (archiveUri == null) return null;
+        String key = ArchiveAccess.key(archiveUri);
+        for (DownloadInfo item : mAllInfoList) {
+            if (item.archiveUri != null && key.equals(ArchiveAccess.key(item.archiveUri))) return item;
         }
+        return null;
     }
 
     public List<DownloadInfo> getAllDownloadInfoList() {
@@ -321,6 +303,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             SpiderQueen spider = SpiderQueen.obtainSpiderQueen(mContext, info, SpiderQueen.MODE_DOWNLOAD);
             mCurrentTask = info;
             mCurrentSpider = spider;
+            mDownloadGeneration++;
             spider.addOnSpiderListener(this);
             info.state = DownloadInfo.STATE_DOWNLOAD;
             info.speed = -1;
@@ -348,6 +331,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
     }
 
     void startDownload(GalleryInfo galleryInfo, @Nullable String label) {
+        if (Settings.getArchiverDownloadId(galleryInfo.gid) != -1L) return;
         if (mCurrentTask != null && mCurrentTask.gid == galleryInfo.gid) {
             // It is current task
             return;
@@ -397,6 +381,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                 Log.e(TAG, "Can't find download info list with label: " + label);
                 return;
             }
+            EhDB.putDownloadInfo(info);
             list.addFirst(info);
 
             // Add to all download list and map
@@ -405,9 +390,6 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
             // Add to wait list
             mWaitList.add(info);
-
-            // Save to
-            EhDB.putDownloadInfo(info);
 
             // Notify
             for (DownloadInfoListener l : mDownloadInfoListeners) {
@@ -432,7 +414,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                     Log.d(TAG, "Can't get download info with gid: " + gid);
                     continue;
                 }
-                if (info.archiveUri != null) {
+                if (info.archiveUri != null || Settings.getArchiverDownloadId(info.gid) != -1L) {
                     continue;
                 }
 
@@ -456,7 +438,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                     Log.d(TAG, "Can't get download info with gid: " + gid);
                     continue;
                 }
-                if (info.archiveUri != null) {
+                if (info.archiveUri != null || Settings.getArchiverDownloadId(info.gid) != -1L) {
                     continue;
                 }
 
@@ -493,6 +475,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         boolean downloadOrder = Settings.getDownloadOrder();
         if (downloadOrder) {
             for (DownloadInfo info : allInfoList) {
+                if (info.archiveUri != null || Settings.getArchiverDownloadId(info.gid) != -1L) continue;
                 if (info.state == DownloadInfo.STATE_NONE || info.state == DownloadInfo.STATE_FAILED) {
                     update = true;
                     // Set state DownloadInfo.STATE_WAIT
@@ -505,6 +488,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             }
         } else {
             for (DownloadInfo info : allInfoList) {
+                if (info.archiveUri != null || Settings.getArchiverDownloadId(info.gid) != -1L) continue;
                 if (info.state == DownloadInfo.STATE_NONE || info.state == DownloadInfo.STATE_FAILED) {
                     update = true;
                     // Set state DownloadInfo.STATE_WAIT
@@ -530,7 +514,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
     public void addDownload(List<DownloadInfo> downloadInfoList) {
         for (DownloadInfo info : downloadInfoList) {
-            if (containDownloadInfo(info.gid)) {
+            if (containDownloadInfo(info.gid) || findArchive(info.archiveUri) != null) {
                 // Contain
                 continue;
             }
@@ -552,20 +536,13 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                     mLabelList.add(EhDB.addDownloadLabel(info.label));
                 }
             }
+            EhDB.putDownloadInfo(info);
             list.add(info);
-            // Sort
-            Collections.sort(list, DATE_DESC_COMPARATOR);
-
-            // Add to all download list and map
             mAllInfoList.add(info);
             mAllInfoMap.put(info.gid, info);
-
-            // Save to
-            EhDB.putDownloadInfo(info);
         }
 
-        // Sort all download list
-        Collections.sort(mAllInfoList, DATE_DESC_COMPARATOR);
+        sortDownloadLists();
 
         // Notify
         new Handler(Looper.getMainLooper()).post(() -> {
@@ -573,6 +550,35 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                 l.onReload();
             }
         });
+    }
+
+    private void sortDownloadLists() {
+        Collections.sort(mAllInfoList, DATE_DESC_COMPARATOR);
+        Collections.sort(mDefaultInfoList, DATE_DESC_COMPARATOR);
+        for (List<DownloadInfo> list : mMap.values()) Collections.sort(list, DATE_DESC_COMPARATOR);
+    }
+
+    /** Called on the main thread after the complete backup has committed. */
+    public void onDatabaseImported(List<DownloadLabel> labels, List<DownloadInfo> downloads) {
+        for (DownloadLabel label : labels) {
+            if (!containLabel(label.getLabel())) {
+                mMap.put(label.getLabel(), new LinkedList<>());
+                mLabelList.add(label);
+            }
+        }
+        for (DownloadInfo info : downloads) {
+            if (containDownloadInfo(info.gid)) continue;
+            LinkedList<DownloadInfo> list = getInfoListForLabel(info.label);
+            if (list == null) list = mDefaultInfoList;
+            list.add(info);
+            mAllInfoList.add(info);
+            mAllInfoMap.put(info.gid, info);
+        }
+        sortDownloadLists();
+        for (DownloadInfoListener listener : mDownloadInfoListeners) {
+            listener.onUpdateLabels();
+            listener.onReload();
+        }
     }
 
     public void addDownloadLabel(List<DownloadLabel> downloadLabelList) {
@@ -586,12 +592,34 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
     }
 
     public void addDownload(GalleryInfo galleryInfo, @Nullable String label, int state) {
-        if (containDownloadInfo(galleryInfo.gid)) {
-            // Contain
+        DownloadInfo existing = getDownloadInfo(galleryInfo.gid);
+        if (existing != null) {
+            if (state == DownloadInfo.STATE_FINISH && existing.archiveUri == null) {
+                if (existing.state == DownloadInfo.STATE_DOWNLOAD || existing.state == DownloadInfo.STATE_WAIT) return;
+                LinkedList<DownloadInfo> target = getInfoListForLabel(label);
+                if (target == null) return;
+                // Do not mutate the live row until SQLite has accepted the update.
+                DownloadInfo saved = new DownloadInfo(existing);
+                saved.time = existing.time;
+                saved.label = label;
+                saved.state = state;
+                EhDB.putDownloadInfo(saved);
+                if (!ObjectUtils.equal(existing.label, label)) {
+                    List<DownloadInfo> old = getInfoListForLabel(existing.label);
+                    if (old != null) old.remove(existing);
+                    target.add(existing);
+                    Collections.sort(target, DATE_DESC_COMPARATOR);
+                }
+                existing.label = label;
+                existing.state = state;
+                existing.legacy = 0;
+                existing.finished = existing.downloaded = existing.total = galleryInfo.pages;
+                existing.fileSize = -1;
+                for (DownloadInfoListener l : mDownloadInfoListeners) l.onReload();
+            }
             return;
         }
 
-        // It is new download info
         DownloadInfo info = new DownloadInfo(galleryInfo);
         info.label = label;
         info.state = state;
@@ -599,24 +627,14 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
         // Add to label download list
         LinkedList<DownloadInfo> list = getInfoListForLabel(info.label);
-        if (!mLabelCountMap.containsKey(label)) {
-            mLabelCountMap.put(label, 1L);
-        } else {
-            long value = mLabelCountMap.get(label) + 1L;
-            mLabelCountMap.put(label, value);
-        }
         if (list == null) {
             Log.e(TAG, "Can't find download info list with label: " + label);
             return;
         }
+        EhDB.putDownloadInfo(info);
         list.addFirst(info);
-
-        // Add to all download list and map
         mAllInfoList.addFirst(info);
         mAllInfoMap.put(galleryInfo.gid, info);
-
-        // Save to
-        EhDB.putDownloadInfo(info);
 
         // Notify
         for (DownloadInfoListener l : mDownloadInfoListeners) {
@@ -648,10 +666,9 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             Log.e(TAG, "Can't find download info list with label: " + label);
             return;
         }
-        list.addFirst(info);
-
-        // Save to
         EhDB.putDownloadInfo(info);
+        list.addFirst(info);
+        mAllInfoList.addFirst(info);
         mAllInfoMap.put(galleryInfo.gid, info);
     }
 
@@ -722,10 +739,14 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         if (info != null) {
             // Remove from DB
             EhDB.removeDownloadInfo(info.gid);
+            if (info.archiveUri != null) Settings.clearArchivePage(info.gid);
 
             // Remove all list and map
             mAllInfoList.remove(info);
             mAllInfoMap.remove(info.gid);
+            if (info.archiveUri != null) {
+                ArchiveAccess.releaseUnused(mContext, Collections.singletonList(info.archiveUri), mAllInfoList);
+            }
 
             // Remove label list
             LinkedList<DownloadInfo> list = getInfoListForLabel(info.label);
@@ -747,6 +768,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
     public void deleteRangeDownload(LongList gidList) {
         stopRangeDownloadInternal(gidList);
+        List<String> removedUris = new ArrayList<>();
 
         for (int i = 0, n = gidList.size(); i < n; i++) {
             long gid = gidList.get(i);
@@ -758,10 +780,12 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
             // Remove from DB
             EhDB.removeDownloadInfo(info.gid);
+            if (info.archiveUri != null) Settings.clearArchivePage(info.gid);
 
             // Remove from all info map
             mAllInfoList.remove(info);
             mAllInfoMap.remove(info.gid);
+            if (info.archiveUri != null) removedUris.add(info.archiveUri);
 
             // Remove from label list
             LinkedList<DownloadInfo> list = getInfoListForLabel(info.label);
@@ -770,6 +794,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             }
         }
 
+        ArchiveAccess.releaseUnused(mContext, removedUris, mAllInfoList);
         // Update listener
         for (DownloadInfoListener l : mDownloadInfoListeners) {
             l.onReload();
@@ -798,6 +823,10 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             protected Void doInBackground(Void... voids) {
                 GalleryInfo galleryInfo = new GalleryInfo();
                 for (DownloadInfo downloadInfo : list) {
+                    if (downloadInfo.archiveUri != null && downloadInfo.archiveUri.startsWith("content://")) {
+                        Settings.clearArchivePage(downloadInfo.gid);
+                        continue;
+                    }
                     galleryInfo.gid = downloadInfo.gid;
                     galleryInfo.token = downloadInfo.token;
                     galleryInfo.title = downloadInfo.title;
@@ -869,6 +898,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         // Release spider
         if (spider != null) {
             spider.removeOnSpiderListener(DownloadManager.this);
+            mDownloadGeneration++;
             SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD);
         }
         mCurrentTask = null;
@@ -1077,6 +1107,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnGetPagesData(pages);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1087,6 +1118,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnGet509Data(index);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1097,6 +1129,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnPageDownloadData(index, contentLength, receivedSize, bytesRead);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1107,6 +1140,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnPageSuccessData(index, finished, downloaded, total);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1117,6 +1151,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnPageFailureDate(index, error, finished, downloaded, total);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1127,6 +1162,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
             task = new NotifyTask();
         }
         task.setOnFinishDate(finished, downloaded, total);
+        task.generation = mDownloadGeneration;
         SimpleHandler.getInstance().post(task);
     }
 
@@ -1149,6 +1185,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
         public static final int TYPE_ON_PAGE_FAILURE = 4;
         public static final int TYPE_ON_FINISH = 5;
 
+        private long generation;
         private int mType;
         private int mPages;
         private int mIndex;
@@ -1205,6 +1242,10 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
 
         @Override
         public void run() {
+            if (generation != mDownloadGeneration || mCurrentTask == null) {
+                mNotifyTaskPool.push(this);
+                return;
+            }
             switch (mType) {
                 case TYPE_ON_GET_PAGES: {
                     DownloadInfo info = mCurrentTask;
@@ -1280,6 +1321,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                     // Release spider
                     if (spider != null) {
                         spider.removeOnSpiderListener(DownloadManager.this);
+                        mDownloadGeneration++;
                         SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD);
                     }
                     // Check null
@@ -1294,7 +1336,7 @@ public class DownloadManager implements SpiderQueen.OnSpiderListener {
                     info.downloaded = mDownloaded;
                     info.total = mTotal;
                     info.legacy = mTotal - mFinished;
-                    if (info.legacy == 0) {
+                    if (mTotal > 0 && info.legacy == 0) {
                         info.state = DownloadInfo.STATE_FINISH;
                     } else {
                         info.state = DownloadInfo.STATE_FAILED;
